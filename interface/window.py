@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import (
     QColor,
@@ -17,10 +19,14 @@ from PySide6.QtWidgets import (
     QComboBox,
     QFormLayout,
     QFrame,
+    QFileDialog,
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
+    QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
@@ -38,6 +44,11 @@ from config import (
     LANGUAGES,
     RESPONSE_STYLES,
 )
+from knowledge.indexer import DocumentInfo
+from knowledge.manager import DocumentLibrary
+from knowledge.search import SearchMatch
+
+DOCUMENTS_DIRECTORY = Path(__file__).resolve().parents[1] / "documents"
 
 
 def _apply_light_palette() -> None:
@@ -175,6 +186,40 @@ class MainWindow(QMainWindow):
         self.clear_transcript_button = QPushButton("Clear transcript")
         self.clear_transcript_button.clicked.connect(self._clear_transcript)
 
+        self.document_status_label = QLabel("Loading course documents...")
+        self.document_status_label.setObjectName("documentStatusLabel")
+        self.document_status_label.setWordWrap(True)
+        self.document_list = QListWidget()
+        self.document_list.setObjectName("documentList")
+        self.document_list.setMinimumHeight(72)
+        self.document_list.setMaximumHeight(120)
+        self.add_documents_button = QPushButton("Add PDFs")
+        self.add_documents_button.clicked.connect(self._add_documents)
+        self.remove_document_button = QPushButton("Remove selected")
+        self.remove_document_button.clicked.connect(self._remove_selected_document)
+        self.refresh_documents_button = QPushButton("Refresh index")
+        self.refresh_documents_button.clicked.connect(
+            self._refresh_document_index
+        )
+        self.document_matches_list = QListWidget()
+        self.document_matches_list.setObjectName("documentMatchesList")
+        self.document_matches_list.setMinimumHeight(72)
+        self.document_matches_list.setMaximumHeight(130)
+        self.document_matches_list.currentItemChanged.connect(
+            self._document_match_selected
+        )
+        self.document_passage_view = QPlainTextEdit()
+        self.document_passage_view.setObjectName("documentPassageView")
+        self.document_passage_view.setReadOnly(True)
+        self.document_passage_view.setPlaceholderText(
+            "Select a match to view the extracted passage and its PDF reference."
+        )
+        self.document_passage_view.setMinimumHeight(105)
+        self.document_search_timer = QTimer(self)
+        self.document_search_timer.setSingleShot(True)
+        self.document_search_timer.setInterval(850)
+        self.document_search_timer.timeout.connect(self._search_lecture_context)
+
         self.language_combo = QComboBox()
         self.language_combo.addItems(LANGUAGES)
         self.language_combo.setCurrentText(DEFAULT_LANGUAGE)
@@ -229,6 +274,20 @@ class MainWindow(QMainWindow):
         self.transcription_service.usage_changed.connect(
             self._transcription_usage_changed
         )
+        self.document_library = DocumentLibrary(DOCUMENTS_DIRECTORY)
+        self.document_library.documents_changed.connect(
+            self._documents_changed
+        )
+        self.document_library.matches_changed.connect(
+            self._document_matches_changed
+        )
+        self.document_library.status_changed.connect(
+            self._document_status_changed
+        )
+        self.document_library.error_occurred.connect(
+            self._document_operation_failed
+        )
+        self.document_library.scan_documents()
         self._startup_retry_timer = QTimer(self)
         self._startup_retry_timer.setInterval(350)
         self._startup_retry_timer.timeout.connect(self._retry_startup_device_scan)
@@ -325,6 +384,20 @@ class MainWindow(QMainWindow):
         transcription_layout.addWidget(self.transcription_usage_label)
         transcription_layout.addWidget(self.transcription_view)
 
+        documents_group = QGroupBox("Course documents and lecture matches")
+        documents_layout = QVBoxLayout(documents_group)
+        documents_layout.setSpacing(8)
+        documents_layout.addWidget(self.document_status_label)
+        documents_layout.addWidget(self.document_list)
+        document_actions = QHBoxLayout()
+        document_actions.addWidget(self.add_documents_button)
+        document_actions.addWidget(self.remove_document_button)
+        document_actions.addWidget(self.refresh_documents_button)
+        documents_layout.addLayout(document_actions)
+        documents_layout.addWidget(QLabel("Relevant passages"))
+        documents_layout.addWidget(self.document_matches_list)
+        documents_layout.addWidget(self.document_passage_view)
+
         phase_note = QLabel(
             "Microphone audio is streamed to Google's Gemini Live API for "
             "transcription. ClassroomAI does not save audio to disk."
@@ -339,6 +412,7 @@ class MainWindow(QMainWindow):
         root_layout.addWidget(subtitle)
         root_layout.addWidget(audio_group)
         root_layout.addWidget(transcription_group, 1)
+        root_layout.addWidget(documents_group)
         root_layout.addWidget(settings_group)
         root_layout.addWidget(phase_note)
         root_layout.addStretch()
@@ -360,6 +434,7 @@ class MainWindow(QMainWindow):
             "#transcriptionStatusLabel { font-weight: 600; }"
             "#transcriptionDetailLabel { color: #475467; font-size: 9pt; }"
             "#transcriptionUsageLabel { color: #475467; font-size: 8pt; }"
+            "#documentStatusLabel { color: #475467; font-size: 9pt; }"
             "QComboBox, QPushButton { min-height: 38px; padding: 0 12px; "
             "font-size: 10pt; }"
             "QComboBox { color: #101828; background: #ffffff; "
@@ -620,6 +695,8 @@ class MainWindow(QMainWindow):
         if segment is None:
             self.transcription_view.clear()
             self.transcription_language_label.setText("Detected language: —")
+            self.document_search_timer.stop()
+            self.document_library.search("")
             return
         if not isinstance(segment, TranscriptSegment):
             return
@@ -641,6 +718,126 @@ class MainWindow(QMainWindow):
             f"\u2066[{timestamp}] {segment.language}:\u2069 {segment.text}"
         )
         self.transcription_view.setTextCursor(cursor)
+        self.document_search_timer.start()
+
+    def _add_documents(self) -> None:
+        selected_paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Add course PDFs",
+            str(DOCUMENTS_DIRECTORY),
+            "PDF files (*.pdf)",
+        )
+        if selected_paths:
+            self.document_library.add_pdfs(selected_paths)
+
+    def _remove_selected_document(self) -> None:
+        selected_item = self.document_list.currentItem()
+        if selected_item is None:
+            self._document_status_changed("Select a PDF to remove.")
+            return
+        document_path = selected_item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(document_path, str):
+            return
+        confirmation = QMessageBox.question(
+            self,
+            "Remove course PDF",
+            "Remove this PDF from the ClassroomAI documents folder?\n\n"
+            "The file will be deleted from that folder.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if confirmation == QMessageBox.StandardButton.Yes:
+            self.document_library.remove_pdf(document_path)
+
+    def _refresh_document_index(self) -> None:
+        self.document_library.scan_documents()
+
+    def _documents_changed(self, documents: object) -> None:
+        if not isinstance(documents, (list, tuple)):
+            self._document_operation_failed("Document index returned invalid data.")
+            return
+        self.document_list.clear()
+        for document in documents:
+            if not isinstance(document, DocumentInfo):
+                continue
+            details = (
+                f"{document.name} · {document.page_count} page(s) · "
+                f"{document.chunk_count} passage(s)"
+            )
+            if document.ocr_pages:
+                details += (
+                    " · OCR required on page(s) "
+                    + ", ".join(map(str, document.ocr_pages))
+                )
+            if document.error:
+                details += f" · Error: {document.error}"
+            item = QListWidgetItem(details)
+            item.setData(Qt.ItemDataRole.UserRole, document.path)
+            item.setToolTip(document.path)
+            self.document_list.addItem(item)
+        if not documents:
+            self.document_list.addItem("No PDFs found. Add course PDFs to begin.")
+        self.document_search_timer.start()
+
+    def _document_matches_changed(self, matches: object) -> None:
+        if not isinstance(matches, (list, tuple)):
+            self._document_operation_failed("Document search returned invalid data.")
+            return
+        self.document_matches_list.clear()
+        if not matches:
+            self.document_matches_list.addItem(
+                "No relevant passages found for the recent lecture."
+            )
+            self.document_passage_view.clear()
+            return
+
+        for match in matches:
+            if not isinstance(match, SearchMatch):
+                continue
+            heading = match.chunk.heading or "No heading detected"
+            item = QListWidgetItem(
+                f"{match.chunk.document_name} · Page {match.chunk.page_number} "
+                f"· {heading}"
+            )
+            item.setData(Qt.ItemDataRole.UserRole, match)
+            self.document_matches_list.addItem(item)
+        if self.document_matches_list.count():
+            self.document_matches_list.setCurrentRow(0)
+
+    def _document_match_selected(
+        self,
+        current: QListWidgetItem | None,
+        previous: QListWidgetItem | None,
+    ) -> None:
+        del previous
+        if current is None:
+            self.document_passage_view.clear()
+            return
+        match = current.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(match, SearchMatch):
+            self.document_passage_view.clear()
+            return
+        heading = match.chunk.heading or "No heading detected"
+        self.document_passage_view.setPlainText(
+            f"{match.chunk.document_name} · Page {match.chunk.page_number}\n"
+            f"{heading}\n\n{match.chunk.text}"
+        )
+
+    def _document_status_changed(self, status: str) -> None:
+        self.document_status_label.setText(status)
+
+    def _document_operation_failed(self, message: str) -> None:
+        current_status = self.document_status_label.text()
+        self.document_status_label.setText(
+            f"{current_status}\nWarning: {message}"
+            if current_status
+            else f"Warning: {message}"
+        )
+
+    def _search_lecture_context(self) -> None:
+        segments = self.transcription_service.get_recent_transcript()
+        query = " ".join(segment.text for segment in segments[-8:])[-2_500:]
+        self.document_library.search(query)
 
     def _clear_transcript(self) -> None:
         self.transcription_service.clear_transcript()
@@ -698,6 +895,7 @@ class MainWindow(QMainWindow):
         self.device_error_label.setText(message)
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self.document_library.close()
         self.transcription_service.shutdown()
         self.audio_manager.shutdown()
         super().closeEvent(event)

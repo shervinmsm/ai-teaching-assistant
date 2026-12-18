@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
+import tempfile
 import unittest
 from datetime import datetime, timezone
+from time import monotonic, sleep
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -11,6 +15,8 @@ from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import QApplication, QScrollArea
 
 from audio.transcription import TranscriptSegment
+from knowledge.indexer import DocumentChunk
+from knowledge.search import SearchMatch
 from interface.window import MainWindow
 
 
@@ -22,8 +28,30 @@ class MainWindowLayoutTests(unittest.TestCase):
             application if isinstance(application, QApplication) else QApplication([])
         )
 
+    def _create_window(self) -> MainWindow:
+        temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary_directory.cleanup)
+        root = Path(temporary_directory.name)
+        with (
+            patch("interface.window.DOCUMENTS_DIRECTORY", root / "documents"),
+            patch(
+                "knowledge.indexer.default_cache_path",
+                return_value=root / "index.json",
+            ),
+        ):
+            window = MainWindow()
+        deadline = monotonic() + 5.0
+        while (
+            "PDF(s) found" not in window.document_status_label.text()
+            and monotonic() < deadline
+        ):
+            self.application.processEvents()
+            sleep(0.01)
+        self.assertIn("PDF(s) found", window.document_status_label.text())
+        return window
+
     def test_listening_button_stays_visible_when_content_scrolls(self) -> None:
-        window = MainWindow()
+        window = self._create_window()
         try:
             window.resize(750, 650)
             window.show()
@@ -45,7 +73,7 @@ class MainWindowLayoutTests(unittest.TestCase):
             window.close()
 
     def test_application_uses_consistent_light_palette(self) -> None:
-        window = MainWindow()
+        window = self._create_window()
         try:
             palette = self.application.palette()
             self.assertEqual(self.application.style().objectName().lower(), "fusion")
@@ -61,7 +89,7 @@ class MainWindowLayoutTests(unittest.TestCase):
             window.close()
 
     def test_transcription_notice_discloses_gemini_audio_streaming(self) -> None:
-        window = MainWindow()
+        window = self._create_window()
         try:
             self.assertIn("Gemini Live API", window.listen_button.toolTip())
             self.assertIn("does not save audio", window.listen_button.toolTip())
@@ -90,6 +118,34 @@ class MainWindowLayoutTests(unittest.TestCase):
             self.assertIn("سلام, this is a test", plain_text)
             self.assertIn("\u2066", plain_text)
             self.assertIn("\u2069", plain_text)
+        finally:
+            window.close()
+
+    def test_selecting_a_document_match_shows_exact_reference_and_passage(self) -> None:
+        window = self._create_window()
+        try:
+            match = SearchMatch(
+                chunk=DocumentChunk(
+                    chunk_id="biology.pdf:2:1",
+                    document_path="biology.pdf",
+                    document_name="biology.pdf",
+                    page_number=2,
+                    heading="Cellular Respiration",
+                    text="Cells release energy through respiration.",
+                ),
+                score=2.5,
+            )
+            window._document_matches_changed((match,))
+
+            self.assertIn("biology.pdf · Page 2", window.document_passage_view.toPlainText())
+            self.assertIn(
+                "Cellular Respiration",
+                window.document_passage_view.toPlainText(),
+            )
+            self.assertIn(
+                "Cells release energy through respiration.",
+                window.document_passage_view.toPlainText(),
+            )
         finally:
             window.close()
 
