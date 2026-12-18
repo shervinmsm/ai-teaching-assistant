@@ -1,0 +1,310 @@
+from __future__ import annotations
+
+from collections.abc import Callable
+import os
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from datetime import datetime, timezone
+from pathlib import Path
+from time import monotonic, sleep
+import unittest
+from unittest.mock import Mock, patch
+
+from PySide6.QtWidgets import QApplication
+
+from ai.assistant import AssistantService, _resolve_citations
+from ai.context import (
+    AssistantReference,
+    ConversationMessage,
+    build_assistant_context,
+)
+from ai.gemini import (
+    GeminiAssistant,
+    GeminiAssistantError,
+    _GeminiRuntime,
+    _create_gemini_runtime,
+)
+from audio.transcription import TranscriptSegment
+from config import GEMINI_ASSISTANT_MODEL
+from knowledge.indexer import DocumentChunk
+from knowledge.search import SearchMatch
+
+
+class AssistantContextTests(unittest.TestCase):
+    def test_builds_bounded_mixed_language_context_with_exact_pdf_sources(self) -> None:
+        transcript = (
+            TranscriptSegment(
+                datetime.now(timezone.utc),
+                "Mixed (فارسی + English)",
+                "The professor explained انرژی in a cell.",
+            ),
+        )
+        match = _make_match(
+            name="biology.pdf",
+            page_number=8,
+            heading="Cellular Energy",
+            text="Cells convert nutrients into usable energy.",
+        )
+        context = build_assistant_context(
+            "این یعنی چی?",
+            transcript,
+            (match,),
+            (ConversationMessage("user", "What did the professor say?"),),
+            "Mixed (فارسی + English)",
+            "Concise",
+            max_transcript_segments=3,
+            max_transcript_characters=200,
+            max_pdf_passages=2,
+            max_passage_characters=100,
+            max_conversation_messages=2,
+        )
+
+        self.assertIn("The professor explained انرژی", context.prompt)
+        self.assertIn("CURRENT QUESTION:\nاین یعنی چی?", context.prompt)
+        self.assertIn("[S1] biology.pdf · Page 8 · Cellular Energy", context.prompt)
+        self.assertEqual(context.references[0].citation, "biology.pdf · Page 8 · Cellular Energy")
+
+    def test_resolves_only_ids_attached_to_retrieved_passages(self) -> None:
+        references = (
+            AssistantReference(
+                "S1",
+                "notes.pdf",
+                4,
+                "Definitions",
+                "A verified passage.",
+            ),
+        )
+
+        answer, used = _resolve_citations(
+            "PDF says this [S1], but unsupported [S99].",
+            references,
+        )
+
+        self.assertEqual(answer, "PDF says this [1], but unsupported.")
+        self.assertEqual(tuple(reference.citation for reference in used), ("notes.pdf · Page 4 · Definitions",))
+
+    def test_prompt_explicitly_handles_missing_evidence(self) -> None:
+        context = build_assistant_context(
+            "When was this discovered?",
+            (),
+            (),
+            (),
+            "English",
+            "Concise",
+            max_transcript_segments=5,
+            max_transcript_characters=500,
+            max_pdf_passages=3,
+            max_passage_characters=500,
+            max_conversation_messages=4,
+        )
+        self.assertIn("No recent transcript is available.", context.prompt)
+        self.assertIn("No relevant PDF passages were found", context.prompt)
+
+
+class GeminiAssistantTests(unittest.TestCase):
+    def test_loads_api_key_from_project_env_without_exposing_it(self) -> None:
+        fake_client = Mock()
+        with (
+            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key-not-a-secret"}),
+            patch("dotenv.load_dotenv") as load_dotenv,
+            patch("google.genai.Client", return_value=fake_client) as client_factory,
+        ):
+            runtime = _create_gemini_runtime()
+
+        self.assertIs(runtime.client, fake_client)
+        load_dotenv.assert_called_once_with(
+            Path(__file__).resolve().parents[1] / ".env",
+            override=False,
+        )
+        self.assertEqual(
+            client_factory.call_args.kwargs["api_key"],
+            "test-key-not-a-secret",
+        )
+        self.assertNotIn("test-key-not-a-secret", repr(runtime))
+
+    def test_uses_official_genai_sdk_and_current_flash_model(self) -> None:
+        from google.genai import types
+
+        client = Mock()
+        client.models.generate_content.return_value = Mock(text="A concise answer.")
+        runtime = _GeminiRuntime(client=client, types=types)
+        assistant = GeminiAssistant(client_factory=lambda: runtime)
+
+        answer = assistant.generate("question context")
+
+        self.assertEqual(answer, "A concise answer.")
+        request = client.models.generate_content.call_args.kwargs
+        self.assertEqual(request["model"], GEMINI_ASSISTANT_MODEL)
+        self.assertEqual(request["contents"], "question context")
+        self.assertEqual(request["config"].max_output_tokens, 1_200)
+        self.assertTrue(request["config"].system_instruction)
+
+    def test_reports_quota_and_empty_response_errors(self) -> None:
+        from google.genai import types
+
+        client = Mock()
+        client.models.generate_content.side_effect = RuntimeError(
+            "429 RESOURCE_EXHAUSTED"
+        )
+        runtime = _GeminiRuntime(client=client, types=types)
+        with self.assertRaisesRegex(GeminiAssistantError, "quota limit"):
+            GeminiAssistant(client_factory=lambda: runtime).generate("question")
+
+        client.models.generate_content.side_effect = None
+        client.models.generate_content.return_value = Mock(text="")
+        with self.assertRaisesRegex(GeminiAssistantError, "empty answer"):
+            GeminiAssistant(client_factory=lambda: runtime).generate("question")
+
+
+class AssistantServiceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        application = QApplication.instance()
+        cls.application = (
+            application if isinstance(application, QApplication) else QApplication([])
+        )
+
+    def test_answers_english_persian_followups_and_clears_history(self) -> None:
+        match = _make_match(
+            name="biology.pdf",
+            page_number=8,
+            heading="Cellular Energy",
+            text="Cells convert nutrients into usable energy.",
+        )
+        generator = _FakeAnswerGenerator(
+            [
+                "Lecture: professor connected it to energy. PDF: Cells use nutrients [S1].",
+                "The professor's point was about usable energy [S1].",
+                "The supplied material does not establish a discovery date.",
+            ]
+        )
+
+        def find_passages(query: str, limit: int) -> tuple[SearchMatch, ...]:
+            del query, limit
+            return (match,)
+
+        service = AssistantService(
+            document_search=find_passages,
+            answer_generator=generator,
+        )
+        replies = []
+        errors: list[str] = []
+        service.answer_ready.connect(replies.append)
+        service.error_occurred.connect(errors.append)
+        transcript = (
+            TranscriptSegment(
+                datetime.now(timezone.utc),
+                "Persian (فارسی)",
+                "انرژی برای سلول مهم است",
+            ),
+        )
+        try:
+            self.assertTrue(
+                service.ask(
+                    "How is انرژی used?",
+                    transcript,
+                    "Mixed (فارسی + English)",
+                    "Concise",
+                )
+            )
+            self.assertTrue(_wait_for(self.application, lambda: len(replies) == 1))
+            self.assertEqual(replies[0].references[0].page_number, 8)
+            self.assertIn("[1]", replies[0].answer)
+
+            self.assertTrue(
+                service.ask(
+                    "یعنی چی؟",
+                    transcript,
+                    "Persian (فارسی)",
+                    "Balanced",
+                )
+            )
+            self.assertTrue(_wait_for(self.application, lambda: len(replies) == 2))
+            self.assertIn("CURRENT QUESTION:\nیعنی چی؟", generator.prompts[1])
+            self.assertIn("How is انرژی used?", generator.prompts[1])
+            self.assertIn("Previously cited PDF references", generator.prompts[1])
+
+            service.clear_conversation()
+            self.assertTrue(
+                service.ask(
+                    "When was this discovered?",
+                    (),
+                    "English",
+                    "Concise",
+                )
+            )
+            self.assertTrue(_wait_for(self.application, lambda: len(replies) == 3))
+            self.assertIn("(No earlier conversation.)", generator.prompts[2])
+            self.assertEqual(errors, [])
+        finally:
+            service.shutdown()
+
+    def test_surfaces_local_search_failures_without_calling_gemini(self) -> None:
+        generator = _FakeAnswerGenerator(["should not be used"])
+
+        def fail_search(query: str, limit: int) -> tuple[SearchMatch, ...]:
+            del query, limit
+            raise OSError("database unavailable")
+
+        service = AssistantService(
+            document_search=fail_search,
+            answer_generator=generator,
+        )
+        errors: list[str] = []
+        service.error_occurred.connect(errors.append)
+        try:
+            self.assertTrue(service.ask("Question", ()))
+            self.assertTrue(_wait_for(self.application, lambda: bool(errors)))
+            self.assertIn("Could not retrieve local PDF context", errors[0])
+            self.assertEqual(generator.prompts, [])
+        finally:
+            service.shutdown()
+
+
+def _make_match(
+    *,
+    name: str,
+    page_number: int,
+    heading: str,
+    text: str,
+) -> SearchMatch:
+    return SearchMatch(
+        chunk=DocumentChunk(
+            chunk_id=f"{name}:{page_number}:1",
+            document_path=str(Path(name)),
+            document_name=name,
+            page_number=page_number,
+            heading=heading,
+            text=text,
+        ),
+        score=1.0,
+    )
+
+
+def _wait_for(
+    application: QApplication,
+    predicate: Callable[[], bool],
+    timeout: float = 5.0,
+) -> bool:
+    deadline = monotonic() + timeout
+    while monotonic() < deadline:
+        application.processEvents()
+        if predicate():
+            return True
+        sleep(0.01)
+    application.processEvents()
+    return predicate()
+
+
+class _FakeAnswerGenerator:
+    def __init__(self, answers: list[str]) -> None:
+        self.answers = list(answers)
+        self.prompts: list[str] = []
+
+    def generate(self, prompt: str) -> str:
+        self.prompts.append(prompt)
+        return self.answers.pop(0)
+
+
+if __name__ == "__main__":
+    unittest.main()

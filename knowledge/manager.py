@@ -68,6 +68,16 @@ class DocumentLibrary(QObject):
         with self._state_lock:
             return self._matches
 
+    def search_for_assistant(
+        self,
+        query: str,
+        limit: int = 5,
+    ) -> tuple[SearchMatch, ...]:
+        """Search locally; callers should run this from a background worker."""
+        with self._state_lock:
+            chunks = self._chunks
+        return self._search_engine.search(query, chunks, limit)
+
     def scan_documents(self) -> None:
         """Check the library and request consent before sending scanned pages."""
         with self._pending_plan_lock:

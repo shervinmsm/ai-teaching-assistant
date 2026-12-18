@@ -14,6 +14,8 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import QApplication, QScrollArea
 
+from ai.assistant import AssistantReply
+from ai.context import AssistantReference
 from audio.transcription import TranscriptSegment
 from knowledge.indexer import DocumentChunk
 from knowledge.search import SearchMatch
@@ -146,6 +148,41 @@ class MainWindowLayoutTests(unittest.TestCase):
                 "Cells release energy through respiration.",
                 window.document_passage_view.toPlainText(),
             )
+        finally:
+            window.close()
+
+    def test_assistant_panel_sends_questions_and_displays_verified_references(self) -> None:
+        window = self._create_window()
+        try:
+            window.assistant_question_input.setPlainText("Explain cellular energy.")
+            with patch.object(window.assistant_service, "ask", return_value=True) as ask:
+                window._send_assistant_question()
+
+            ask.assert_called_once()
+            self.assertEqual(ask.call_args.args[0], "Explain cellular energy.")
+            self.assertIn("You: Explain cellular energy.", window.assistant_conversation_view.toPlainText())
+
+            window._assistant_answer_ready(
+                AssistantReply(
+                    question="Explain cellular energy.",
+                    answer="Cells use nutrients to produce usable energy [1].",
+                    references=(
+                        AssistantReference(
+                            "S1",
+                            "biology.pdf",
+                            8,
+                            "Cellular Energy",
+                            "Cells convert nutrients into energy.",
+                        ),
+                    ),
+                )
+            )
+            conversation = window.assistant_conversation_view.toPlainText()
+            self.assertIn("Cells use nutrients to produce usable energy [1].", conversation)
+            self.assertIn("biology.pdf · Page 8 · Cellular Energy", conversation)
+
+            window._clear_assistant_conversation()
+            self.assertEqual(window.assistant_conversation_view.toPlainText(), "")
         finally:
             window.close()
 

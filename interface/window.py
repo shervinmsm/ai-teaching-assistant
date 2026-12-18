@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ai.assistant import AssistantReply, AssistantService
 from audio.devices import AudioDevice, AudioDevices
 from audio.manager import AudioManager
 from audio.transcription import TranscriptSegment, TranscriptionService
@@ -216,6 +217,34 @@ class MainWindow(QMainWindow):
             "Select a match to view the extracted passage and its PDF reference."
         )
         self.document_passage_view.setMinimumHeight(105)
+        self.assistant_status_label = QLabel("Ready")
+        self.assistant_status_label.setObjectName("assistantStatusLabel")
+        self.assistant_conversation_view = QPlainTextEdit()
+        self.assistant_conversation_view.setObjectName("assistantConversationView")
+        self.assistant_conversation_view.setReadOnly(True)
+        self.assistant_conversation_view.setPlaceholderText(
+            "Ask about the lecture or course materials to begin a conversation."
+        )
+        self.assistant_conversation_view.setMinimumHeight(180)
+        self.assistant_conversation_view.document().setMaximumBlockCount(1_000)
+        self.assistant_question_input = QPlainTextEdit()
+        self.assistant_question_input.setObjectName("assistantQuestionInput")
+        self.assistant_question_input.setPlaceholderText(
+            "Ask a question in English, فارسی, or both…"
+        )
+        self.assistant_question_input.setMinimumHeight(68)
+        self.assistant_question_input.setMaximumHeight(100)
+        self.assistant_question_input.textChanged.connect(
+            self._assistant_question_changed
+        )
+        self.assistant_send_button = QPushButton("Ask Gemini")
+        self.assistant_send_button.setObjectName("assistantSendButton")
+        self.assistant_send_button.setEnabled(False)
+        self.assistant_send_button.clicked.connect(self._send_assistant_question)
+        self.assistant_clear_button = QPushButton("Clear conversation")
+        self.assistant_clear_button.clicked.connect(
+            self._clear_assistant_conversation
+        )
         self.document_search_timer = QTimer(self)
         self.document_search_timer.setSingleShot(True)
         self.document_search_timer.setInterval(850)
@@ -293,6 +322,17 @@ class MainWindow(QMainWindow):
         )
         self.document_library.vision_confirmation_pending.connect(
             self._vision_confirmation_pending_changed
+        )
+        self.assistant_service = AssistantService(
+            self.document_library.search_for_assistant
+        )
+        self.assistant_service.pending_changed.connect(
+            self._assistant_pending_changed
+        )
+        self.assistant_service.answer_ready.connect(self._assistant_answer_ready)
+        self.assistant_service.error_occurred.connect(self._assistant_error)
+        self.assistant_service.conversation_cleared.connect(
+            self.assistant_conversation_view.clear
         )
         self.document_library.scan_documents()
         self._startup_retry_timer = QTimer(self)
@@ -405,9 +445,25 @@ class MainWindow(QMainWindow):
         documents_layout.addWidget(self.document_matches_list)
         documents_layout.addWidget(self.document_passage_view)
 
+        assistant_group = QGroupBox("Gemini lecture assistant")
+        assistant_layout = QVBoxLayout(assistant_group)
+        assistant_layout.setSpacing(8)
+        assistant_header = QHBoxLayout()
+        assistant_header.addWidget(self.assistant_status_label)
+        assistant_header.addStretch()
+        assistant_header.addWidget(self.assistant_clear_button)
+        assistant_layout.addLayout(assistant_header)
+        assistant_layout.addWidget(self.assistant_conversation_view)
+        assistant_actions = QHBoxLayout()
+        assistant_actions.addWidget(self.assistant_question_input, 1)
+        assistant_actions.addWidget(self.assistant_send_button)
+        assistant_layout.addLayout(assistant_actions)
+
         phase_note = QLabel(
             "Microphone audio is streamed to Google's Gemini Live API for "
-            "transcription. ClassroomAI does not save audio to disk."
+            "transcription. When you ask Gemini a question, recent transcript "
+            "segments and relevant local PDF passages are also sent. "
+            "ClassroomAI does not save audio to disk."
         )
         phase_note.setWordWrap(True)
         phase_note.setStyleSheet(
@@ -420,6 +476,7 @@ class MainWindow(QMainWindow):
         root_layout.addWidget(audio_group)
         root_layout.addWidget(transcription_group, 1)
         root_layout.addWidget(documents_group)
+        root_layout.addWidget(assistant_group)
         root_layout.addWidget(settings_group)
         root_layout.addWidget(phase_note)
         root_layout.addStretch()
@@ -442,6 +499,7 @@ class MainWindow(QMainWindow):
             "#transcriptionDetailLabel { color: #475467; font-size: 9pt; }"
             "#transcriptionUsageLabel { color: #475467; font-size: 8pt; }"
             "#documentStatusLabel { color: #475467; font-size: 9pt; }"
+            "#assistantStatusLabel { color: #475467; font-size: 9pt; }"
             "QComboBox, QPushButton { min-height: 38px; padding: 0 12px; "
             "font-size: 10pt; }"
             "QComboBox { color: #101828; background: #ffffff; "
@@ -900,6 +958,80 @@ class MainWindow(QMainWindow):
         query = " ".join(segment.text for segment in segments[-8:])[-2_500:]
         self.document_library.search(query)
 
+    def _assistant_question_changed(self) -> None:
+        self.assistant_send_button.setEnabled(
+            bool(self.assistant_question_input.toPlainText().strip())
+            and self.assistant_status_label.text() != "Thinking…"
+        )
+
+    def _send_assistant_question(self) -> None:
+        question = self.assistant_question_input.toPlainText().strip()
+        if not question:
+            return
+        accepted = self.assistant_service.ask(
+            question,
+            self.transcription_service.get_recent_transcript(),
+            self.language_combo.currentText(),
+            self.response_style_combo.currentText(),
+        )
+        if not accepted:
+            return
+        self._append_assistant_message("You", question)
+        self.assistant_question_input.clear()
+
+    def _assistant_pending_changed(self, pending: bool) -> None:
+        self.assistant_status_label.setText(
+            "Thinking…" if pending else "Ready"
+        )
+        self.assistant_send_button.setEnabled(
+            not pending
+            and bool(self.assistant_question_input.toPlainText().strip())
+        )
+
+    def _assistant_answer_ready(self, result: object) -> None:
+        if not isinstance(result, AssistantReply):
+            self._assistant_error("Gemini returned an invalid answer.")
+            return
+        self._append_assistant_message("ClassroomAI", result.answer)
+        if result.references:
+            citations = "\n".join(
+                f"[{index}] {reference.citation}"
+                for index, reference in enumerate(result.references, start=1)
+            )
+            self._append_assistant_message("PDF references", citations)
+
+    def _assistant_error(self, message: str) -> None:
+        self.assistant_status_label.setText("Error")
+        self.assistant_status_label.setToolTip(message)
+        self._append_assistant_message("Assistant error", message)
+        self.assistant_send_button.setEnabled(
+            bool(self.assistant_question_input.toPlainText().strip())
+        )
+
+    def _append_assistant_message(self, speaker: str, message: str) -> None:
+        cursor = self.assistant_conversation_view.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        if not self.assistant_conversation_view.document().isEmpty():
+            cursor.insertBlock()
+        block_format = QTextBlockFormat()
+        is_persian = any(
+            "\u0600" <= character <= "\u06ff"
+            or "\u0750" <= character <= "\u077f"
+            or "\u08a0" <= character <= "\u08ff"
+            for character in message
+        )
+        block_format.setLayoutDirection(
+            Qt.LayoutDirection.RightToLeft
+            if is_persian
+            else Qt.LayoutDirection.LeftToRight
+        )
+        cursor.setBlockFormat(block_format)
+        cursor.insertText(f"{speaker}: {message.strip()}")
+        self.assistant_conversation_view.setTextCursor(cursor)
+
+    def _clear_assistant_conversation(self) -> None:
+        self.assistant_service.clear_conversation()
+
     def _clear_transcript(self) -> None:
         self.transcription_service.clear_transcript()
 
@@ -957,6 +1089,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self.document_library.close()
+        self.assistant_service.shutdown()
         self.transcription_service.shutdown()
         self.audio_manager.shutdown()
         super().closeEvent(event)

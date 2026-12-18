@@ -1,0 +1,258 @@
+"""Background assistant orchestration for local context and Gemini answers."""
+
+from __future__ import annotations
+
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
+import re
+from threading import Lock
+from typing import Callable, Iterable, Protocol
+
+from PySide6.QtCore import QObject, Signal
+
+from ai.context import (
+    AssistantReference,
+    ConversationMessage,
+    build_assistant_context,
+)
+from ai.gemini import GeminiAssistant, GeminiAssistantError
+from audio.transcription import TranscriptSegment
+from config import (
+    ASSISTANT_MAX_CONVERSATION_TURNS,
+    ASSISTANT_MAX_PASSAGE_CHARACTERS,
+    ASSISTANT_MAX_PDF_PASSAGES,
+    ASSISTANT_MAX_QUESTION_CHARACTERS,
+    ASSISTANT_MAX_TRANSCRIPT_CHARACTERS,
+    ASSISTANT_MAX_TRANSCRIPT_SEGMENTS,
+    DEFAULT_LANGUAGE,
+    DEFAULT_RESPONSE_STYLE,
+)
+from knowledge.search import SearchMatch
+
+SOURCE_MARKER_PATTERN = re.compile(r"\[S(\d+)\]")
+
+
+@dataclass(frozen=True)
+class AssistantReply:
+    question: str
+    answer: str
+    references: tuple[AssistantReference, ...]
+
+
+class _AnswerGenerator(Protocol):
+    def generate(self, prompt: str) -> str: ...
+
+
+class AssistantService(QObject):
+    """Keep local retrieval and Gemini requests off the GUI thread."""
+
+    pending_changed = Signal(bool)
+    answer_ready = Signal(object)
+    error_occurred = Signal(str)
+    conversation_cleared = Signal()
+
+    def __init__(
+        self,
+        document_search: Callable[[str, int], tuple[SearchMatch, ...]],
+        answer_generator: _AnswerGenerator | None = None,
+    ) -> None:
+        super().__init__()
+        self._document_search = document_search
+        self._answer_generator = answer_generator or GeminiAssistant()
+        self._executor = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="ClassroomAI-Assistant",
+        )
+        self._lock = Lock()
+        self._history: list[ConversationMessage] = []
+        self._generation = 0
+        self._pending = False
+        self._closed = False
+
+    def ask(
+        self,
+        question: str,
+        transcript: Iterable[TranscriptSegment],
+        response_language: str = DEFAULT_LANGUAGE,
+        response_style: str = DEFAULT_RESPONSE_STYLE,
+    ) -> bool:
+        normalized_question = question.strip()
+        if not normalized_question:
+            return False
+        if len(normalized_question) > ASSISTANT_MAX_QUESTION_CHARACTERS:
+            self.error_occurred.emit(
+                f"Questions are limited to {ASSISTANT_MAX_QUESTION_CHARACTERS:,} characters."
+            )
+            return False
+
+        with self._lock:
+            if self._closed:
+                failure_message = "The assistant is closed."
+                generation = self._generation
+                history = ()
+            elif self._pending:
+                failure_message = "Wait for the current answer to finish."
+                generation = self._generation
+                history = ()
+            else:
+                failure_message = ""
+                self._pending = True
+                generation = self._generation
+                history = tuple(self._history)
+        if failure_message:
+            self.error_occurred.emit(failure_message)
+            return False
+        recent_transcript = tuple(transcript)[-ASSISTANT_MAX_TRANSCRIPT_SEGMENTS:]
+        self.pending_changed.emit(True)
+
+        try:
+            future = self._executor.submit(
+                self._answer_question,
+                normalized_question,
+                recent_transcript,
+                history,
+                response_language,
+                response_style,
+            )
+        except RuntimeError as error:
+            with self._lock:
+                self._pending = False
+            self.pending_changed.emit(False)
+            self.error_occurred.emit(f"Could not start the assistant: {error}")
+            return False
+        future.add_done_callback(
+            lambda completed: self._complete_request(
+                completed,
+                generation,
+                normalized_question,
+            )
+        )
+        return True
+
+    def clear_conversation(self) -> None:
+        with self._lock:
+            self._generation += 1
+            self._history.clear()
+            self._pending = False
+        self.pending_changed.emit(False)
+        self.conversation_cleared.emit()
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._generation += 1
+            self._pending = False
+        self._executor.shutdown(wait=False, cancel_futures=True)
+
+    def _answer_question(
+        self,
+        question: str,
+        transcript: tuple[TranscriptSegment, ...],
+        history: tuple[ConversationMessage, ...],
+        response_language: str,
+        response_style: str,
+    ) -> AssistantReply:
+        transcript_query = " ".join(
+            segment.text for segment in transcript[-3:] if segment.text.strip()
+        )
+        search_query = f"{transcript_query}\n{question}".strip()
+        try:
+            matches = self._document_search(search_query, ASSISTANT_MAX_PDF_PASSAGES)
+        except Exception as error:
+            raise RuntimeError(
+                f"Could not retrieve local PDF context: {type(error).__name__}: {error}"
+            ) from error
+
+        context = build_assistant_context(
+            question,
+            transcript,
+            matches,
+            history,
+            response_language,
+            response_style,
+            max_transcript_segments=ASSISTANT_MAX_TRANSCRIPT_SEGMENTS,
+            max_transcript_characters=ASSISTANT_MAX_TRANSCRIPT_CHARACTERS,
+            max_pdf_passages=ASSISTANT_MAX_PDF_PASSAGES,
+            max_passage_characters=ASSISTANT_MAX_PASSAGE_CHARACTERS,
+            max_conversation_messages=ASSISTANT_MAX_CONVERSATION_TURNS * 2,
+        )
+        answer = self._answer_generator.generate(context.prompt)
+        safe_answer, cited_references = _resolve_citations(
+            answer,
+            context.references,
+        )
+        return AssistantReply(
+            question=question,
+            answer=safe_answer,
+            references=cited_references,
+        )
+
+    def _complete_request(
+        self,
+        future: Future[AssistantReply],
+        generation: int,
+        question: str,
+    ) -> None:
+        try:
+            reply = future.result()
+            error_message = ""
+        except GeminiAssistantError as error:
+            reply = None
+            error_message = str(error)
+        except Exception as error:
+            reply = None
+            error_message = f"Assistant request failed: {type(error).__name__}: {error}"
+
+        with self._lock:
+            if self._closed or generation != self._generation:
+                return
+            self._pending = False
+            if reply is not None:
+                self._history.extend(
+                    (
+                        ConversationMessage(role="user", content=question),
+                        ConversationMessage(
+                            role="assistant",
+                            content=_history_answer(reply),
+                        ),
+                    )
+                )
+                max_messages = ASSISTANT_MAX_CONVERSATION_TURNS * 2
+                self._history = self._history[-max_messages:]
+
+        self.pending_changed.emit(False)
+        if reply is not None:
+            self.answer_ready.emit(reply)
+        elif error_message:
+            self.error_occurred.emit(error_message)
+
+
+def _resolve_citations(
+    answer: str,
+    references: tuple[AssistantReference, ...],
+) -> tuple[str, tuple[AssistantReference, ...]]:
+    references_by_id = {reference.source_id: reference for reference in references}
+    cited: list[AssistantReference] = []
+    citation_numbers: dict[str, int] = {}
+
+    def replace_marker(match: re.Match[str]) -> str:
+        source_id = f"S{match.group(1)}"
+        reference = references_by_id.get(source_id)
+        if reference is None:
+            return ""
+        if source_id not in citation_numbers:
+            cited.append(reference)
+            citation_numbers[source_id] = len(cited)
+        return f"[{citation_numbers[source_id]}]"
+
+    safe_answer = SOURCE_MARKER_PATTERN.sub(replace_marker, answer).strip()
+    safe_answer = re.sub(r"[ \t]+([,.;!?])", r"\1", safe_answer)
+    safe_answer = re.sub(r"\n{3,}", "\n\n", safe_answer)
+    return safe_answer, tuple(cited)
+
+
+def _history_answer(reply: AssistantReply) -> str:
+    if not reply.references:
+        return reply.answer
+    citations = "\n".join(f"- {reference.citation}" for reference in reply.references)
+    return f"{reply.answer}\nPreviously cited PDF references:\n{citations}"

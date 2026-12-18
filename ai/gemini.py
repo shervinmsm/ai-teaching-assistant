@@ -1,1 +1,115 @@
-"""Gemini connection."""
+"""Google GenAI client and text-generation wrapper for the assistant."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import os
+from pathlib import Path
+from typing import Any, Callable
+
+from config import (
+    ASSISTANT_MAX_OUTPUT_TOKENS,
+    GEMINI_ASSISTANT_MODEL,
+)
+from ai.instructions import ASSISTANT_SYSTEM_INSTRUCTION
+
+ASSISTANT_REQUEST_TIMEOUT_MS = 45_000
+
+
+class GeminiAssistantError(RuntimeError):
+    """A Gemini assistant request could not be completed."""
+
+
+@dataclass(frozen=True)
+class _GeminiRuntime:
+    client: Any
+    types: Any
+
+
+def _create_gemini_runtime() -> _GeminiRuntime:
+    try:
+        from dotenv import load_dotenv
+        from google import genai
+        from google.genai import types
+    except ImportError as error:
+        raise GeminiAssistantError(
+            "Gemini dependencies are missing. Install the packages in requirements.txt."
+        ) from error
+
+    env_file = Path(__file__).resolve().parents[1] / ".env"
+    load_dotenv(env_file, override=False)
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key or not api_key.strip():
+        raise GeminiAssistantError(
+            "GEMINI_API_KEY is missing. Add it to the project .env file and restart."
+        )
+    return _GeminiRuntime(
+        client=genai.Client(
+            api_key=api_key.strip(),
+            http_options=types.HttpOptions(timeout=ASSISTANT_REQUEST_TIMEOUT_MS),
+        ),
+        types=types,
+    )
+
+
+class GeminiAssistant:
+    """Generate bounded text answers through Google's official GenAI SDK."""
+
+    def __init__(
+        self,
+        client_factory: Callable[[], _GeminiRuntime] = _create_gemini_runtime,
+        model: str = GEMINI_ASSISTANT_MODEL,
+    ) -> None:
+        self._client_factory = client_factory
+        self.model = model
+        self._runtime: _GeminiRuntime | None = None
+
+    def generate(self, prompt: str) -> str:
+        try:
+            if self._runtime is None:
+                self._runtime = self._client_factory()
+            response = self._runtime.client.models.generate_content(
+                model=self.model,
+                contents=prompt,
+                config=self._runtime.types.GenerateContentConfig(
+                    system_instruction=ASSISTANT_SYSTEM_INSTRUCTION,
+                    temperature=0.3,
+                    max_output_tokens=ASSISTANT_MAX_OUTPUT_TOKENS,
+                ),
+            )
+        except GeminiAssistantError:
+            raise
+        except Exception as error:
+            raise GeminiAssistantError(_explain_api_error(error)) from error
+
+        text = getattr(response, "text", None)
+        if not isinstance(text, str) or not text.strip():
+            raise GeminiAssistantError(
+                "Gemini returned an empty answer. Please rephrase your question and try again."
+            )
+        return text.strip()
+
+
+def _explain_api_error(error: Exception) -> str:
+    detail = str(error).strip()
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if api_key:
+        detail = detail.replace(api_key, "[redacted]")
+    searchable = f"{type(error).__name__} {detail}".casefold()
+    if any(token in searchable for token in ("429", "resource_exhausted", "quota", "rate limit")):
+        return (
+            "Gemini rate or quota limit reached. Wait briefly, check your Google AI "
+            "quota, and try again."
+        )
+    if any(token in searchable for token in ("401", "403", "api key", "unauthenticated")):
+        return (
+            "Gemini authentication failed. Check that GEMINI_API_KEY in .env is "
+            "valid and enabled for the Gemini API."
+        )
+    if isinstance(error, (TimeoutError, ConnectionError, OSError)) or any(
+        token in searchable
+        for token in ("timeout", "connection", "network", "unavailable", "503", "502")
+    ):
+        return "Could not reach Gemini. Check your internet connection and try again."
+    safe_detail = detail or type(error).__name__
+    return f"Gemini request failed ({type(error).__name__}): {safe_detail}"
