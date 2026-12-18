@@ -1,1 +1,127 @@
-"""Capture Adobe Connect audio."""
+"""Non-persistent, bounded-chunk audio capture."""
+
+from __future__ import annotations
+
+from queue import Empty, Full, Queue
+from collections.abc import Callable
+
+import numpy as np
+import sounddevice as sd
+
+DEFAULT_SAMPLE_RATE = 16_000
+DEFAULT_CHUNK_FRAMES = 1_024
+MAX_QUEUED_CHUNKS = 8
+
+
+class AudioCapture:
+    """Capture mono float audio and retain only a small rolling chunk queue."""
+
+    def __init__(
+        self,
+        device_index: int,
+        sample_rate: int = DEFAULT_SAMPLE_RATE,
+        chunk_frames: int = DEFAULT_CHUNK_FRAMES,
+        on_level: Callable[[float], None] | None = None,
+    ) -> None:
+        self.device_index = device_index
+        self.sample_rate = sample_rate
+        self.chunk_frames = chunk_frames
+        self._on_level = on_level
+        self._stream: sd.InputStream | None = None
+        self._chunks: Queue[np.ndarray] = Queue(maxsize=MAX_QUEUED_CHUNKS)
+
+    @property
+    def is_running(self) -> bool:
+        return self._stream is not None and self._stream.active
+
+    def start(self) -> int:
+        """Start capture, falling back to the device default rate if required."""
+        device = sd.query_devices(self.device_index)
+        if int(device["max_input_channels"]) < 1:
+            raise sd.PortAudioError(f"Device {self.device_index} has no input channels.")
+
+        try:
+            sd.check_input_settings(
+                device=self.device_index,
+                channels=1,
+                dtype="float32",
+                samplerate=self.sample_rate,
+            )
+        except sd.PortAudioError:
+            fallback_rate = int(round(float(device["default_samplerate"])))
+            if fallback_rate == self.sample_rate:
+                raise
+            sd.check_input_settings(
+                device=self.device_index,
+                channels=1,
+                dtype="float32",
+                samplerate=fallback_rate,
+            )
+            self.sample_rate = fallback_rate
+
+        stream = sd.InputStream(
+            device=self.device_index,
+            samplerate=self.sample_rate,
+            channels=1,
+            dtype="float32",
+            blocksize=self.chunk_frames,
+            callback=self._audio_callback,
+        )
+        try:
+            stream.start()
+        except sd.PortAudioError:
+            stream.close()
+            raise
+
+        self._stream = stream
+        return self.sample_rate
+
+    def get_chunk(self, timeout: float = 0.0) -> np.ndarray | None:
+        """Return the next mono chunk, or None when no chunk is available."""
+        try:
+            if timeout <= 0:
+                return self._chunks.get_nowait()
+            return self._chunks.get(timeout=timeout)
+        except Empty:
+            return None
+
+    def stop(self) -> None:
+        """Stop capture and discard queued audio from the old stream."""
+        stream = self._stream
+        self._stream = None
+        if stream is not None:
+            try:
+                if stream.active:
+                    stream.stop()
+            finally:
+                stream.close()
+        self._discard_queued_chunks()
+
+    def _audio_callback(
+        self,
+        indata: np.ndarray,
+        frames: int,
+        timing: object,
+        status: sd.CallbackFlags,
+    ) -> None:
+        del frames, timing, status
+        chunk = indata[:, 0].copy()
+        try:
+            self._chunks.put_nowait(chunk)
+        except Full:
+            try:
+                self._chunks.get_nowait()
+            except Empty:
+                pass
+            self._chunks.put_nowait(chunk)
+
+        rms = float(np.sqrt(np.mean(np.square(chunk))))
+        if self._on_level is not None:
+            self._on_level(rms)
+
+    def _discard_queued_chunks(self) -> None:
+        while True:
+            try:
+                self._chunks.get_nowait()
+            except Empty:
+                return
