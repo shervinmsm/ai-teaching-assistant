@@ -8,7 +8,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
 
 import pymupdf
 
@@ -17,27 +17,36 @@ VISION_PROMPT_VERSION = 1
 PDF_RENDER_SCALE = 2.0
 PDF_JPEG_QUALITY = 92
 VISION_BATCH_SIZE = 5
-MAX_OUTPUT_TOKENS = 3_000
+MAX_OUTPUT_TOKENS = 12_000
 INPUT_PRICE_PER_MILLION_TOKENS = 0.25
 OUTPUT_PRICE_PER_MILLION_TOKENS = 1.50
 ESTIMATED_INPUT_TOKENS_PER_PAGE = 2_300
 ESTIMATED_OUTPUT_TOKENS_PER_PAGE = 1_500
 
-VISION_PROMPT = """Analyze this single scanned course-book PDF page. Read visible
-English and Persian (Farsi) text, headings, handwritten notes, tables, equations,
-diagrams, and illustrations. Transcribe the text as accurately as it is legible.
-Describe meaningful visual information briefly when it is not already clear from
-the transcription. Do not infer missing content or guess at illegible words.
-Put unclear content in unreadable_content and explain what is unclear. Return
-only a JSON object with these fields:
+VISION_PROMPT = """Analyze each scanned course-book page image following this
+prompt. Read visible English and Persian (Farsi) text, headings, handwritten
+notes, tables, equations, diagrams, and illustrations. Transcribe visible text
+as accurately as it is legible. Describe meaningful visual information briefly
+when it is not already clear from the transcription. Do not infer missing
+content or guess at illegible words. Put unclear content in unreadable_content
+and explain what is unclear.
+
+The request contains one or more images, each preceded by a PAGE_SLOT label.
+Return exactly one result per input image, in the same order, with the matching
+slot number. Return only this JSON structure:
 {
-  "headings": ["visible section or unit headings"],
-  "extracted_text": "visible printed and handwritten text, preserving useful order",
-  "visual_description": "concise description of diagrams, tables, equations, or illustrations",
-  "unreadable_content": ["specific text or visual details that cannot be read reliably"]
+  "pages": [
+    {
+      "slot": 1,
+      "headings": ["visible section or unit headings"],
+      "extracted_text": "visible printed and handwritten text, preserving useful order",
+      "visual_description": "concise description of diagrams, tables, equations, or illustrations",
+      "unreadable_content": ["specific text or visual details that cannot be read reliably"]
+    }
+  ]
 }
 Use empty strings or arrays when a field is not applicable. Do not return or
-guess a document name or page number; ClassroomAI attaches the exact PDF
+guess a document name or source page number; ClassroomAI attaches the exact PDF
 filename and page number from the source."""
 
 
@@ -90,6 +99,16 @@ class VisionPageCache:
             return None
         try:
             data = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and "analysis" in data:
+                if (
+                    data.get("document_name") != Path(document_path).name
+                    or data.get("page_number") != page_number
+                    or data.get("image_sha256") != image_sha256
+                    or data.get("model") != VISION_MODEL
+                    or data.get("prompt_version") != VISION_PROMPT_VERSION
+                ):
+                    return None
+                return _deserialize_analysis(data["analysis"])
             return _deserialize_analysis(data)
         except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
             return None
@@ -114,7 +133,18 @@ class VisionPageCache:
                 delete=False,
             ) as temporary_file:
                 temporary_path = Path(temporary_file.name)
-                json.dump(asdict(analysis), temporary_file, ensure_ascii=False)
+                json.dump(
+                    {
+                        "document_name": Path(document_path).name,
+                        "page_number": page_number,
+                        "image_sha256": image_sha256,
+                        "model": VISION_MODEL,
+                        "prompt_version": VISION_PROMPT_VERSION,
+                        "analysis": asdict(analysis),
+                    },
+                    temporary_file,
+                    ensure_ascii=False,
+                )
             temporary_path.replace(cache_path)
         finally:
             if temporary_path is not None and temporary_path.exists():
@@ -146,27 +176,52 @@ class VisionAnalysisError(RuntimeError):
 
 
 class GeminiPageAnalyzer:
-    """Analyze one page per request using Google's official Gemini SDK."""
+    """Analyze small page batches using Google's official Gemini SDK."""
 
     def __init__(self) -> None:
         self._client: Any | None = None
         self._types: Any | None = None
 
     def analyze(self, image_bytes: bytes) -> VisionPageAnalysis:
-        try:
-            if self._client is None or self._types is None:
-                self._client, self._types = _create_gemini_runtime()
+        page = RenderedPdfPage(page_number=1, image_bytes=image_bytes, image_sha256="")
+        return self.analyze_batch((page,))[0]
 
-            response = self._client.models.generate_content(
+    def analyze_batch(
+        self,
+        pages: Sequence[RenderedPdfPage],
+    ) -> tuple[VisionPageAnalysis, ...]:
+        if not pages:
+            return ()
+        if len(pages) > VISION_BATCH_SIZE:
+            raise VisionAnalysisError(
+                f"Gemini vision batches are limited to {VISION_BATCH_SIZE} pages."
+            )
+
+        contents: list[Any] = [VISION_PROMPT]
+        for slot in range(1, len(pages) + 1):
+            contents.extend(
+                (
+                    f"PAGE_SLOT: {slot}",
+                    None,
+                )
+            )
+        try:
+            client = self._client
+            types = self._types
+            if client is None or types is None:
+                client, types = _create_gemini_runtime()
+                self._client = client
+                self._types = types
+
+            for slot, page in enumerate(pages, start=1):
+                contents[2 * slot] = types.Part.from_bytes(
+                    data=page.image_bytes,
+                    mime_type="image/jpeg",
+                )
+            response = client.models.generate_content(
                 model=VISION_MODEL,
-                contents=[
-                    self._types.Part.from_bytes(
-                        data=image_bytes,
-                        mime_type="image/jpeg",
-                    ),
-                    VISION_PROMPT,
-                ],
-                config=self._types.GenerateContentConfig(
+                contents=contents,
+                config=types.GenerateContentConfig(
                     response_mime_type="application/json",
                     max_output_tokens=MAX_OUTPUT_TOKENS,
                     temperature=0,
@@ -178,34 +233,64 @@ class GeminiPageAnalyzer:
             ) from error
         response_text = getattr(response, "text", None)
         if not isinstance(response_text, str) or not response_text.strip():
-            raise RuntimeError("Gemini returned an empty vision analysis.")
+            raise VisionAnalysisError("Gemini returned an empty vision analysis.")
         try:
             payload = json.loads(response_text)
         except json.JSONDecodeError as error:
-            raise RuntimeError(
+            raise VisionAnalysisError(
                 f"Gemini returned invalid JSON for a PDF page: {error}"
             ) from error
         if not isinstance(payload, dict):
-            raise RuntimeError("Gemini returned an invalid PDF page analysis.")
+            raise VisionAnalysisError("Gemini returned an invalid PDF batch analysis.")
+        page_results = payload.get("pages")
+        if not isinstance(page_results, list) or len(page_results) != len(pages):
+            raise VisionAnalysisError(
+                "Gemini returned an incomplete PDF page batch; no pages in this "
+                "batch were cached."
+            )
+
+        parsed_by_slot: dict[int, VisionPageAnalysis] = {}
+        for result in page_results:
+            if not isinstance(result, dict):
+                raise VisionAnalysisError(
+                    "Gemini returned an invalid result in a PDF page batch."
+                )
+            slot_value = result.get("slot")
+            if (
+                isinstance(slot_value, bool)
+                or not isinstance(slot_value, int)
+                or slot_value < 1
+                or slot_value > len(pages)
+                or slot_value in parsed_by_slot
+            ):
+                raise VisionAnalysisError(
+                    "Gemini returned invalid or duplicate page slots."
+                )
+            try:
+                parsed_by_slot[slot_value] = _parse_page_analysis(result)
+            except ValueError as error:
+                raise VisionAnalysisError(str(error)) from error
+        if set(parsed_by_slot) != set(range(1, len(pages) + 1)):
+            raise VisionAnalysisError(
+                "Gemini did not return every requested page slot."
+            )
 
         usage = getattr(response, "usage_metadata", None)
-        return VisionPageAnalysis(
-            headings=_string_tuple(payload.get("headings", []), "headings"),
-            extracted_text=_string_value(payload.get("extracted_text", ""), "extracted_text"),
-            visual_description=_string_value(
-                payload.get("visual_description", ""),
-                "visual_description",
-            ),
-            unreadable_content=_string_tuple(
-                payload.get("unreadable_content", []),
-                "unreadable_content",
-            ),
-            input_tokens=_optional_token_count(
-                getattr(usage, "prompt_token_count", None)
-            ),
-            output_tokens=_optional_token_count(
-                getattr(usage, "candidates_token_count", None)
-            ),
+        input_tokens = _optional_token_count(
+            getattr(usage, "prompt_token_count", None)
+        )
+        output_tokens = _optional_token_count(
+            getattr(usage, "candidates_token_count", None)
+        )
+        return tuple(
+            _with_allocated_usage(
+                parsed_by_slot[slot],
+                slot - 1,
+                len(pages),
+                input_tokens,
+                output_tokens,
+            )
+            for slot in range(1, len(pages) + 1)
         )
 
 
@@ -310,6 +395,49 @@ def _deserialize_analysis(data: object) -> VisionPageAnalysis:
     )
 
 
+def _parse_page_analysis(data: dict[str, Any]) -> VisionPageAnalysis:
+    return VisionPageAnalysis(
+        headings=_string_tuple(data.get("headings", []), "headings"),
+        extracted_text=_string_value(data.get("extracted_text", ""), "extracted_text"),
+        visual_description=_string_value(
+            data.get("visual_description", ""),
+            "visual_description",
+        ),
+        unreadable_content=_string_tuple(
+            data.get("unreadable_content", []),
+            "unreadable_content",
+        ),
+    )
+
+
+def _with_allocated_usage(
+    analysis: VisionPageAnalysis,
+    result_index: int,
+    result_count: int,
+    input_tokens: int | None,
+    output_tokens: int | None,
+) -> VisionPageAnalysis:
+    return VisionPageAnalysis(
+        headings=analysis.headings,
+        extracted_text=analysis.extracted_text,
+        visual_description=analysis.visual_description,
+        unreadable_content=analysis.unreadable_content,
+        input_tokens=_allocate_tokens(input_tokens, result_index, result_count),
+        output_tokens=_allocate_tokens(output_tokens, result_index, result_count),
+    )
+
+
+def _allocate_tokens(
+    token_count: int | None,
+    result_index: int,
+    result_count: int,
+) -> int | None:
+    if token_count is None:
+        return None
+    base, remainder = divmod(token_count, result_count)
+    return base + int(result_index < remainder)
+
+
 def _string_value(value: object, field_name: str) -> str:
     if not isinstance(value, str):
         raise ValueError(f"Gemini returned an invalid {field_name} field.")
@@ -323,9 +451,9 @@ def _string_tuple(value: object, field_name: str) -> tuple[str, ...]:
 
 
 def _optional_token_count(value: object) -> int | None:
-    if value is None:
-        return None
-    if isinstance(value, bool):
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if not isinstance(value, str):
         return None
     try:
         token_count = int(value)

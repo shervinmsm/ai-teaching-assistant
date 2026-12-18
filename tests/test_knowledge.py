@@ -3,8 +3,9 @@ from __future__ import annotations
 import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import tempfile
 from time import monotonic, sleep
@@ -21,6 +22,7 @@ from knowledge.pdf_reader import extract_pdf_pages
 from knowledge.search import LocalDocumentSearch, tokenize
 from knowledge.vision import (
     GeminiPageAnalyzer,
+    RenderedPdfPage,
     VISION_MODEL,
     VISION_PROMPT,
     VisionAnalysisError,
@@ -329,6 +331,20 @@ class GeminiVisionIndexTests(unittest.TestCase):
             self.assertEqual(snapshot.documents[0].ocr_pages, ())
             self.assertEqual(snapshot.chunks[0].document_name, path.name)
             self.assertEqual(snapshot.chunks[0].page_number, 1)
+            page_cache_file = page_cache._cache_path(
+                path,
+                1,
+                plan.uncached_pages[0].image_sha256,
+            )
+            saved_page = json.loads(page_cache_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved_page["document_name"], path.name)
+            self.assertEqual(saved_page["page_number"], 1)
+            self.assertIn("کلروفیل", saved_page["analysis"]["extracted_text"])
+            index_data = json.loads((root / "index.json").read_text(encoding="utf-8"))
+            cached_document = index_data["documents"][str(path.resolve())]
+            self.assertEqual(cached_document["document_name"], path.name)
+            self.assertEqual(cached_document["pages"][0]["page_number"], 1)
+            self.assertIn("کلروفیل", cached_document["pages"][0]["text"])
 
             search = LocalDocumentSearch()
             matches = search.search("کلروفیل نور", snapshot.chunks)
@@ -350,6 +366,42 @@ class GeminiVisionIndexTests(unittest.TestCase):
             )
             self.assertEqual(cached.vision_reused_count, 1)
             self.assertEqual(len(analyzer.calls), 1)
+
+    def test_sends_scanned_pages_in_bounded_batches_and_caches_each_page(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            path = root / "six-page-course.pdf"
+            _create_scanned_pdf(path, page_count=6)
+            analyzer = _FakeVisionAnalyzer()
+            indexer = DocumentIndexer(
+                root / "index.json",
+                vision_cache=VisionPageCache(root / "vision-cache"),
+                vision_analyzer_factory=lambda: analyzer,
+            )
+            plan = indexer.prepare_vision_index((path,))
+            self.assertEqual(plan.batch_count, 2)
+            snapshot = indexer.index_documents(
+                (path,),
+                vision_approved=True,
+                vision_plan=plan,
+            )
+
+            self.assertEqual(analyzer.calls, [5, 1])
+            self.assertEqual(snapshot.vision_analyzed_count, 6)
+            self.assertEqual(
+                [chunk.page_number for chunk in snapshot.chunks],
+                [1, 2, 3, 4, 5, 6],
+            )
+            document_cache = json.loads(
+                (root / "index.json").read_text(encoding="utf-8")
+            )["documents"][str(path.resolve())]
+            self.assertEqual(
+                [page["page_number"] for page in document_cache["pages"]],
+                [1, 2, 3, 4, 5, 6],
+            )
+            self.assertTrue(
+                all(page["text"] for page in document_cache["pages"])
+            )
 
     def test_declining_vision_does_not_send_pages_or_cache_an_incomplete_index(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -428,8 +480,9 @@ class GeminiPageAnalyzerTests(unittest.TestCase):
 
         response = Mock(
             text=(
-                '{"headings":["Unit 1"],"extracted_text":"سلام",'
-                '"visual_description":"","unreadable_content":[]}'
+                '{"pages":[{"slot":1,"headings":["Unit 1"],'
+                '"extracted_text":"سلام","visual_description":"",'
+                '"unreadable_content":[]}]}'
             ),
             usage_metadata=Mock(
                 prompt_token_count=123,
@@ -450,7 +503,9 @@ class GeminiPageAnalyzerTests(unittest.TestCase):
         self.assertEqual(analysis.output_tokens, 45)
         request = client.models.generate_content.call_args.kwargs
         self.assertEqual(request["model"], VISION_MODEL)
-        self.assertEqual(request["contents"][1], VISION_PROMPT)
+        self.assertEqual(request["contents"][0], VISION_PROMPT)
+        self.assertEqual(request["contents"][1], "PAGE_SLOT: 1")
+        self.assertIsInstance(request["contents"][2], types.Part)
 
     def test_surfaces_gemini_quota_and_network_errors(self) -> None:
         from google.genai import types
@@ -463,6 +518,33 @@ class GeminiPageAnalyzerTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(VisionAnalysisError, "quota exceeded"):
                 GeminiPageAnalyzer().analyze(b"image bytes")
+
+    def test_reads_page_cache_records_from_the_previous_format(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "old-course.pdf"
+            cache = VisionPageCache(Path(temporary_directory) / "vision-cache")
+            page_cache_path = cache._cache_path(path, 3, "old-image-hash")
+            page_cache_path.parent.mkdir(parents=True)
+            page_cache_path.write_text(
+                json.dumps(
+                    {
+                        "headings": ["Legacy heading"],
+                        "extracted_text": "Saved page text",
+                        "visual_description": "",
+                        "unreadable_content": [],
+                        "input_tokens": 25,
+                        "output_tokens": 10,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            cached = cache.get(path, 3, "old-image-hash")
+
+            self.assertIsNotNone(cached)
+            assert cached is not None
+            self.assertEqual(cached.extracted_text, "Saved page text")
+            self.assertEqual(cached.input_tokens, 25)
 
 
 def _wait_until(
@@ -480,17 +562,18 @@ def _wait_until(
     return predicate()
 
 
-def _create_scanned_pdf(path: Path) -> None:
+def _create_scanned_pdf(path: Path, page_count: int = 1) -> None:
     document = pymupdf.open()
     try:
-        page = document.new_page()
-        image = pymupdf.Pixmap(
-            pymupdf.csRGB,
-            pymupdf.IRect(0, 0, 20, 20),
-            False,
-        )
-        image.clear_with(255)
-        page.insert_image(page.rect, stream=image.tobytes("png"))
+        for _ in range(page_count):
+            page = document.new_page()
+            image = pymupdf.Pixmap(
+                pymupdf.csRGB,
+                pymupdf.IRect(0, 0, 20, 20),
+                False,
+            )
+            image.clear_with(255)
+            page.insert_image(page.rect, stream=image.tobytes("png"))
         document.save(path)
     finally:
         document.close()
@@ -500,15 +583,21 @@ class _FakeVisionAnalyzer:
     def __init__(self) -> None:
         self.calls: list[int] = []
 
-    def analyze(self, image_bytes: bytes) -> VisionPageAnalysis:
-        self.calls.append(len(image_bytes))
-        return VisionPageAnalysis(
-            headings=("Photosynthesis",),
-            extracted_text="Chlorophyll captures light. کلروفیل نور را جذب می‌کند",
-            visual_description="Table with cells.",
-            unreadable_content=(),
-            input_tokens=100,
-            output_tokens=50,
+    def analyze_batch(
+        self,
+        pages: Sequence[RenderedPdfPage],
+    ) -> tuple[VisionPageAnalysis, ...]:
+        self.calls.append(len(pages))
+        return tuple(
+            VisionPageAnalysis(
+                headings=("Photosynthesis",),
+                extracted_text="Chlorophyll captures light. کلروفیل نور را جذب می‌کند",
+                visual_description="Table with cells.",
+                unreadable_content=(),
+                input_tokens=100,
+                output_tokens=50,
+            )
+            for _ in pages
         )
 
 
