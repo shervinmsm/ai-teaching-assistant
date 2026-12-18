@@ -239,6 +239,7 @@ class TranscriptionService(QObject):
         self._capture_started_at = 0.0
         self._capture_active = False
         self._prepare_requested = False
+        self._runtime_ready = False
         self._shutdown = Event()
         self._events: Queue[tuple[str, tuple[object, ...]]] = Queue(
             maxsize=MAX_UI_EVENTS
@@ -267,7 +268,13 @@ class TranscriptionService(QObject):
     def prepare(self) -> None:
         """Load the Gemini client asynchronously before opening the microphone."""
         with self._state_lock:
-            self._prepare_requested = True
+            runtime_ready = self._runtime_ready
+            if not runtime_ready:
+                self._prepare_requested = True
+        if runtime_ready:
+            self._post_event("status", "Processing", "Gemini Live is ready.")
+            self._post_event("model_ready")
+            return
         self._post_event(
             "status",
             "Processing",
@@ -421,6 +428,9 @@ class TranscriptionService(QObject):
                         continue
                     if self._shutdown.is_set():
                         break
+                    with self._state_lock:
+                        self._runtime_ready = True
+                        self._prepare_requested = False
                     self._post_event("model_ready")
 
                 with self._state_lock:

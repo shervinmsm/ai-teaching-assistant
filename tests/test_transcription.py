@@ -239,7 +239,7 @@ class TranscriptionServiceTests(unittest.TestCase):
         service = TranscriptionService(source, client_factory=client_factory)
         segments: list[TranscriptSegment] = []
         usage_updates: list[str] = []
-        model_ready = Event()
+        model_ready_count: list[None] = []
         stopped = Event()
         service.segment_ready.connect(
             lambda segment: segments.append(segment)
@@ -247,7 +247,7 @@ class TranscriptionServiceTests(unittest.TestCase):
             else None
         )
         service.usage_changed.connect(usage_updates.append)
-        service.model_ready.connect(model_ready.set)
+        service.model_ready.connect(lambda: model_ready_count.append(None))
 
         def capture_stopped_status(status: str, detail: str) -> None:
             del detail
@@ -258,7 +258,7 @@ class TranscriptionServiceTests(unittest.TestCase):
 
         try:
             service.prepare()
-            self.assertTrue(self._wait_until(model_ready.is_set))
+            self.assertTrue(self._wait_until(lambda: len(model_ready_count) == 1))
 
             service.start_capture(GEMINI_SAMPLE_RATE)
             self._push_audio(source)
@@ -289,6 +289,9 @@ class TranscriptionServiceTests(unittest.TestCase):
                 sent_before_pause,
             )
 
+            service.stop_capture()
+            service.prepare()
+            self.assertTrue(self._wait_until(lambda: len(model_ready_count) == 2))
             service.start_capture(GEMINI_SAMPLE_RATE)
             self._push_audio(source)
             self.assertTrue(self._wait_until(lambda: len(segments) == 2))
