@@ -5,6 +5,7 @@ import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import QApplication, QScrollArea
 
 from interface.window import MainWindow
@@ -13,7 +14,10 @@ from interface.window import MainWindow
 class MainWindowLayoutTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.application = QApplication.instance() or QApplication([])
+        application = QApplication.instance()
+        cls.application = (
+            application if isinstance(application, QApplication) else QApplication([])
+        )
 
     def test_listening_button_stays_visible_when_content_scrolls(self) -> None:
         window = MainWindow()
@@ -34,6 +38,22 @@ class MainWindowLayoutTests(unittest.TestCase):
                 central_widget.rect().bottom(),
             )
             self.assertGreater(scroll_area.verticalScrollBar().maximum(), 0)
+        finally:
+            window.close()
+
+    def test_application_uses_consistent_light_palette(self) -> None:
+        window = MainWindow()
+        try:
+            palette = self.application.palette()
+            self.assertEqual(self.application.style().objectName().lower(), "fusion")
+            self.assertEqual(
+                palette.color(QPalette.ColorRole.Window).name(),
+                "#f8fafc",
+            )
+            self.assertEqual(
+                palette.color(QPalette.ColorRole.Text).name(),
+                "#101828",
+            )
         finally:
             window.close()
 

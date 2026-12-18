@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QCloseEvent, QFont, QGuiApplication
+from PySide6.QtGui import QColor, QCloseEvent, QFont, QGuiApplication, QPalette
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QFormLayout,
     QFrame,
@@ -31,11 +32,54 @@ from config import (
 )
 
 
+def _apply_light_palette() -> None:
+    application = QApplication.instance()
+    if not isinstance(application, QApplication):
+        return
+
+    application.setStyle("Fusion")
+    palette = QPalette()
+    palette.setColor(QPalette.ColorRole.Window, QColor("#f8fafc"))
+    palette.setColor(QPalette.ColorRole.WindowText, QColor("#101828"))
+    palette.setColor(QPalette.ColorRole.Base, QColor("#ffffff"))
+    palette.setColor(QPalette.ColorRole.AlternateBase, QColor("#f2f4f7"))
+    palette.setColor(QPalette.ColorRole.Text, QColor("#101828"))
+    palette.setColor(QPalette.ColorRole.Button, QColor("#ffffff"))
+    palette.setColor(QPalette.ColorRole.ButtonText, QColor("#101828"))
+    palette.setColor(QPalette.ColorRole.Highlight, QColor("#175cd3"))
+    palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
+    palette.setColor(QPalette.ColorRole.ToolTipBase, QColor("#101828"))
+    palette.setColor(QPalette.ColorRole.ToolTipText, QColor("#ffffff"))
+    palette.setColor(QPalette.ColorRole.PlaceholderText, QColor("#667085"))
+    palette.setColor(
+        QPalette.ColorGroup.Disabled,
+        QPalette.ColorRole.WindowText,
+        QColor("#667085"),
+    )
+    palette.setColor(
+        QPalette.ColorGroup.Disabled,
+        QPalette.ColorRole.Text,
+        QColor("#667085"),
+    )
+    palette.setColor(
+        QPalette.ColorGroup.Disabled,
+        QPalette.ColorRole.ButtonText,
+        QColor("#667085"),
+    )
+    palette.setColor(
+        QPalette.ColorGroup.Disabled,
+        QPalette.ColorRole.Button,
+        QColor("#f2f4f7"),
+    )
+    application.setPalette(palette)
+
+
 class MainWindow(QMainWindow):
     """Main window with live device discovery, capture, and playback tests."""
 
     def __init__(self) -> None:
         super().__init__()
+        _apply_light_palette()
         self.setWindowTitle("ClassroomAI")
         screen = QGuiApplication.primaryScreen()
         if screen is None:
@@ -191,6 +235,7 @@ class MainWindow(QMainWindow):
 
     def _build_layout(self) -> None:
         central_widget = QWidget()
+        central_widget.setObjectName("mainContainer")
         main_layout = QVBoxLayout(central_widget)
         main_layout.setContentsMargins(12, 12, 12, 12)
         main_layout.setSpacing(10)
@@ -201,6 +246,7 @@ class MainWindow(QMainWindow):
         scroll_area.setFrameShape(QFrame.Shape.NoFrame)
 
         content_widget = QWidget()
+        content_widget.setObjectName("contentSurface")
         root_layout = QVBoxLayout(content_widget)
         root_layout.setContentsMargins(24, 20, 24, 20)
         root_layout.setSpacing(12)
@@ -280,7 +326,10 @@ class MainWindow(QMainWindow):
         main_layout.addWidget(self.listen_button)
         self.setCentralWidget(central_widget)
         self.setStyleSheet(
-            "QMainWindow { background: #f8fafc; }"
+            "QMainWindow, QWidget#mainContainer, QWidget#contentSurface, "
+            "QScrollArea, QScrollArea QWidget#qt_scrollarea_viewport { "
+            "background-color: #f8fafc; }"
+            "QScrollArea { border: none; }"
             "QGroupBox { color: #101828; font-size: 11pt; font-weight: 600; "
             "background: #ffffff; border: 1px solid #d0d5dd; border-radius: 10px; "
             "margin-top: 12px; padding: 12px; }"
@@ -293,6 +342,7 @@ class MainWindow(QMainWindow):
             "QComboBox { color: #101828; background: #ffffff; "
             "border: 1px solid #98a2b3; border-radius: 6px; }"
             "QComboBox:hover { border-color: #175cd3; }"
+            "QComboBox::drop-down { width: 28px; border-left: 1px solid #d0d5dd; }"
             "QComboBox QAbstractItemView { color: #101828; background: #ffffff; "
             "selection-background-color: #dbeafe; selection-color: #101828; }"
             "QProgressBar { min-height: 24px; color: #101828; text-align: center; "
@@ -300,7 +350,8 @@ class MainWindow(QMainWindow):
             "QProgressBar::chunk { background: #12b76a; border-radius: 4px; }"
             "QPlainTextEdit { color: #101828; background: #ffffff; "
             "border: 1px solid #98a2b3; border-radius: 6px; padding: 8px; "
-            "font-size: 10pt; }"
+            "font-size: 10pt; selection-background-color: #175cd3; "
+            "selection-color: #ffffff; }"
             "QPushButton { color: #101828; border: 1px solid #98a2b3; "
             "border-radius: 6px; background: #ffffff; }"
             "QPushButton:hover { background: #eff6ff; border-color: #175cd3; }"
@@ -308,6 +359,15 @@ class MainWindow(QMainWindow):
             "#listenButton { color: #ffffff; background: #175cd3; "
             "border-color: #175cd3; font-weight: 600; }"
             "#listenButton:hover { background: #1849a9; }"
+            "QScrollBar:vertical { width: 12px; background: #f2f4f7; "
+            "margin: 2px; border-radius: 6px; }"
+            "QScrollBar::handle:vertical { min-height: 28px; "
+            "background: #98a2b3; border-radius: 5px; }"
+            "QScrollBar::handle:vertical:hover { background: #667085; }"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { "
+            "height: 0; }"
+            "QToolTip { color: #ffffff; background: #101828; "
+            "border: 1px solid #344054; padding: 4px; }"
         )
 
     def refresh_audio_devices(self) -> None:
