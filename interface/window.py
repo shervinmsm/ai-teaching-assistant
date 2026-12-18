@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtGui import QCloseEvent, QFont
 from PySide6.QtWidgets import (
     QComboBox,
     QFormLayout,
@@ -33,7 +33,9 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("ClassroomAI")
-        self.setMinimumSize(540, 610)
+        self.resize(800, 760)
+        self.setMinimumSize(640, 680)
+        self.setFont(QFont("Segoe UI", 10))
         self._listening_requested = False
         self._capture_active = False
         self._playback_active = False
@@ -43,8 +45,14 @@ class MainWindow(QMainWindow):
 
         self.input_device_combo = QComboBox()
         self.input_device_combo.setObjectName("inputDeviceCombo")
+        self._configure_device_combo(self.input_device_combo)
+        self.input_device_combo.addItem("Finding microphones...")
+        self.input_device_combo.setEnabled(False)
         self.output_device_combo = QComboBox()
         self.output_device_combo.setObjectName("outputDeviceCombo")
+        self._configure_device_combo(self.output_device_combo)
+        self.output_device_combo.addItem("Finding speakers...")
+        self.output_device_combo.setEnabled(False)
 
         self.refresh_button = QPushButton("Refresh devices")
         self.refresh_button.clicked.connect(self.refresh_audio_devices)
@@ -122,51 +130,69 @@ class MainWindow(QMainWindow):
         progress.setTextVisible(True)
         return progress
 
+    @staticmethod
+    def _configure_device_combo(combo: QComboBox) -> None:
+        combo.setMinimumHeight(40)
+        combo.setMinimumContentsLength(36)
+        combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+
     def _build_layout(self) -> None:
         central_widget = QWidget()
         root_layout = QVBoxLayout(central_widget)
-        root_layout.setContentsMargins(28, 24, 28, 24)
-        root_layout.setSpacing(16)
+        root_layout.setContentsMargins(32, 28, 32, 28)
+        root_layout.setSpacing(18)
 
         title = QLabel("ClassroomAI")
-        title.setStyleSheet("font-size: 24px; font-weight: 700; color: #101828;")
-        subtitle = QLabel("Phase 2 · Audio management")
-        subtitle.setStyleSheet("color: #667085;")
+        title.setStyleSheet(
+            "font-size: 26px; font-weight: 700; color: #101828;"
+        )
+        subtitle = QLabel("Audio setup and device testing")
+        subtitle.setStyleSheet("font-size: 11pt; color: #475467;")
 
         header_layout = QHBoxLayout()
+        header_layout.setSpacing(14)
         header_layout.addWidget(title)
         header_layout.addStretch()
         header_layout.addWidget(self.status_label)
 
-        audio_group = QGroupBox("Audio devices and levels")
+        audio_group = QGroupBox("Microphone and speaker")
         audio_form = QFormLayout(audio_group)
-        audio_form.setSpacing(10)
-        audio_form.addRow("Input device", self.input_device_combo)
-        audio_form.addRow("Input level", self.input_level_bar)
-        audio_form.addRow("Output device", self.output_device_combo)
+        audio_form.setSpacing(14)
+        audio_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        audio_form.addRow("Microphone (input)", self.input_device_combo)
+        audio_form.addRow("Microphone level", self.input_level_bar)
+        audio_form.addRow("Speaker or headphones (output)", self.output_device_combo)
         audio_form.addRow("Output level", self.output_level_bar)
 
         device_actions = QHBoxLayout()
+        device_actions.setSpacing(10)
         device_actions.addWidget(self.refresh_button)
-        device_actions.addWidget(self.test_output_button)
-        device_actions.addWidget(self.stop_playback_button)
+        device_actions.addStretch()
         audio_form.addRow("", device_actions)
+        playback_actions = QHBoxLayout()
+        playback_actions.setSpacing(10)
+        playback_actions.addWidget(self.test_output_button)
+        playback_actions.addWidget(self.stop_playback_button)
+        audio_form.addRow("", playback_actions)
         audio_form.addRow("", self.device_error_label)
 
-        settings_group = QGroupBox("Basic settings")
+        settings_group = QGroupBox("Assistant preferences")
         settings_form = QFormLayout(settings_group)
-        settings_form.setSpacing(10)
+        settings_form.setSpacing(14)
         settings_form.addRow("Language", self.language_combo)
         settings_form.addRow("Response style", self.response_style_combo)
 
         phase_note = QLabel(
-            "Audio is processed in short, bounded in-memory chunks and is never "
-            "saved. Capture pauses during playback to reduce feedback."
+            "Choose a microphone and speaker from the lists above. Device changes "
+            "apply immediately. Audio is held only in short memory buffers and is "
+            "never saved. Capture pauses during playback to reduce feedback."
         )
         phase_note.setWordWrap(True)
         phase_note.setStyleSheet(
-            "color: #475467; background: #f9fafb; "
-            "border: 1px solid #eaecf0; border-radius: 6px; padding: 10px;"
+            "color: #344054; background: #f2f4f7; "
+            "border: 1px solid #d0d5dd; border-radius: 8px; padding: 14px;"
         )
 
         root_layout.addLayout(header_layout)
@@ -179,19 +205,27 @@ class MainWindow(QMainWindow):
 
         self.setCentralWidget(central_widget)
         self.setStyleSheet(
-            "QMainWindow { background: white; }"
-            "QGroupBox { font-weight: 600; border: 1px solid #d0d5dd; "
-            "border-radius: 8px; margin-top: 10px; padding: 14px 12px 12px; }"
-            "QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 4px; }"
-            "QComboBox, QPushButton { min-height: 34px; padding: 0 10px; }"
-            "QProgressBar { min-height: 20px; text-align: center; "
-            "border: 1px solid #d0d5dd; border-radius: 4px; }"
-            "QProgressBar::chunk { background: #12b76a; border-radius: 3px; }"
-            "QPushButton { border: 1px solid #d0d5dd; border-radius: 6px; "
-            "background: #ffffff; }"
-            "QPushButton:hover { background: #f2f4f7; }"
-            "QPushButton:disabled { color: #98a2b3; background: #f2f4f7; }"
-            "#listenButton { color: white; background: #175cd3; "
+            "QMainWindow { background: #f8fafc; }"
+            "QGroupBox { color: #101828; font-size: 11pt; font-weight: 600; "
+            "background: #ffffff; border: 1px solid #d0d5dd; border-radius: 10px; "
+            "margin-top: 12px; padding: 18px 16px 16px; }"
+            "QGroupBox::title { subcontrol-origin: margin; left: 14px; padding: 0 6px; }"
+            "QLabel { color: #344054; }"
+            "QComboBox, QPushButton { min-height: 38px; padding: 0 12px; "
+            "font-size: 10pt; }"
+            "QComboBox { color: #101828; background: #ffffff; "
+            "border: 1px solid #98a2b3; border-radius: 6px; }"
+            "QComboBox:hover { border-color: #175cd3; }"
+            "QComboBox QAbstractItemView { color: #101828; background: #ffffff; "
+            "selection-background-color: #dbeafe; selection-color: #101828; }"
+            "QProgressBar { min-height: 24px; color: #101828; text-align: center; "
+            "background: #ffffff; border: 1px solid #98a2b3; border-radius: 5px; }"
+            "QProgressBar::chunk { background: #12b76a; border-radius: 4px; }"
+            "QPushButton { color: #101828; border: 1px solid #98a2b3; "
+            "border-radius: 6px; background: #ffffff; }"
+            "QPushButton:hover { background: #eff6ff; border-color: #175cd3; }"
+            "QPushButton:disabled { color: #667085; background: #f2f4f7; }"
+            "#listenButton { color: #ffffff; background: #175cd3; "
             "border-color: #175cd3; font-weight: 600; }"
             "#listenButton:hover { background: #1849a9; }"
         )
@@ -222,10 +256,14 @@ class MainWindow(QMainWindow):
         old_input = self.input_device_combo.currentData()
         old_output = self.output_device_combo.currentData()
         input_index = self._preferred_device(
-            old_input, devices.default_input, devices.inputs
+            old_input,
+            devices.default_input,
+            devices.inputs,
         )
         output_index = self._preferred_device(
-            old_output, devices.default_output, devices.outputs
+            old_output,
+            devices.default_output,
+            devices.outputs,
         )
 
         self._populate_combo(
@@ -276,8 +314,14 @@ class MainWindow(QMainWindow):
         if devices:
             for device in devices:
                 combo.addItem(device.label, device.index)
+                combo.setItemData(
+                    combo.count() - 1,
+                    device.label,
+                    Qt.ItemDataRole.ToolTipRole,
+                )
             if selected_index is not None:
                 combo.setCurrentIndex(combo.findData(selected_index))
+                combo.setToolTip(combo.currentText())
             combo.setEnabled(True)
         else:
             combo.addItem(empty_text, None)

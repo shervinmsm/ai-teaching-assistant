@@ -28,6 +28,7 @@ def query_audio_devices() -> AudioDevices:
     """Return devices capable of input or output, along with system defaults."""
     host_apis = sd.query_hostapis()
     devices: list[dict[str, Any]] = sd.query_devices()
+    default_input, default_output = sd.default.device
     inputs: list[AudioDevice] = []
     outputs: list[AudioDevice] = []
 
@@ -37,14 +38,27 @@ def query_audio_devices() -> AudioDevices:
             host_api_name = str(host_apis[host_api_index]["name"])
         else:
             host_api_name = f"Host API {host_api_index}"
-        label = f'{device["name"]} — {host_api_name}'
+        if host_api_name.startswith("Windows "):
+            host_api_name = host_api_name.removeprefix("Windows ")
+        device_name = str(device["name"])
 
         if int(device["max_input_channels"]) > 0:
-            inputs.append(AudioDevice(index=index, label=label))
+            default_label = " - Windows default" if index == default_input else ""
+            inputs.append(
+                AudioDevice(
+                    index=index,
+                    label=f"{device_name}{default_label} ({host_api_name})",
+                )
+            )
         if int(device["max_output_channels"]) > 0:
-            outputs.append(AudioDevice(index=index, label=label))
+            default_label = " - Windows default" if index == default_output else ""
+            outputs.append(
+                AudioDevice(
+                    index=index,
+                    label=f"{device_name}{default_label} ({host_api_name})",
+                )
+            )
 
-    default_input, default_output = sd.default.device
     return AudioDevices(
         inputs=tuple(inputs),
         outputs=tuple(outputs),
