@@ -1,0 +1,1 @@
+"""AI personality and rules."""
