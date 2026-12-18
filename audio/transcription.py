@@ -1,59 +1,78 @@
-"""Local, rolling lecture transcription with Faster-Whisper."""
+"""Streaming Gemini transcription and bounded lecture context."""
 
 from __future__ import annotations
 
+import asyncio
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from queue import Empty, Full, Queue
+from math import gcd
 import os
+from pathlib import Path
+from queue import Empty, Full, Queue
 import re
 from threading import Event, Lock, Thread
-from time import time
-from typing import Protocol
+from time import monotonic, time
+from typing import Any, Protocol
 import unicodedata
 
 import numpy as np
 from PySide6.QtCore import QObject, QTimer, Signal
+from scipy.signal import resample_poly
 
-SAMPLE_WINDOW_SECONDS = 5
+GEMINI_MODEL = "gemini-transcribe-live-1"
+GEMINI_API_VERSION = "v1beta"
+GEMINI_SAMPLE_RATE = 16_000
+AUDIO_BATCH_FRAMES = 2_048
+LIVE_SESSION_SECONDS = 9 * 60 + 30
 MAX_TRANSCRIPT_AGE = timedelta(minutes=30)
 MAX_TRANSCRIPT_SEGMENTS = 2_000
 MAX_UI_EVENTS = 2_048
-SILENCE_RMS_THRESHOLD = 0.003
-MODEL_SIZE = "small"
+ESTIMATED_COST_PER_AUDIO_MINUTE = 0.0064
+RETRY_INITIAL_SECONDS = 1.0
+RETRY_MAX_SECONDS = 30.0
+NETWORK_ERROR_MARKERS = (
+    "TIMEOUT",
+    "CONNECTION",
+    "CONNECTERROR",
+    "NETWORK",
+    "PROTOCOL",
+)
 
 
 @dataclass(frozen=True)
 class TranscriptSegment:
-    """A recognized speech segment with its capture-time timestamp."""
+    """A recognized speech segment with its receipt-time timestamp."""
 
     timestamp: datetime
     language: str
     text: str
 
 
-class _WhisperSegment(Protocol):
-    start: float
-    text: str
-
-
-class _WhisperInfo(Protocol):
-    language: str
-
-
-class _WhisperModel(Protocol):
-    def transcribe(
+class _LiveSession(Protocol):
+    async def send_realtime_input(
         self,
-        audio: np.ndarray,
         *,
-        language: str | None,
-        beam_size: int,
-        vad_filter: bool,
-        vad_parameters: dict[str, int],
-        condition_on_previous_text: bool,
-    ) -> tuple[Iterable[_WhisperSegment], _WhisperInfo]: ...
+        audio: object | None = None,
+        audio_stream_end: bool | None = None,
+    ) -> object: ...
+
+    def receive(self) -> AsyncIterator[object]: ...
+
+
+@dataclass(frozen=True)
+class _GeminiRuntime:
+    client: Any
+    types: Any
+
+
+class _MissingApiKeyError(RuntimeError):
+    """Raised when the app cannot find the user-configured Gemini key."""
+
+
+class _MissingGeminiDependenciesError(RuntimeError):
+    """Raised when the official Gemini SDK or dotenv dependency is unavailable."""
 
 
 class _AudioSource(Protocol):
@@ -63,22 +82,30 @@ class _AudioSource(Protocol):
     ) -> tuple[np.ndarray, float] | None: ...
 
 
-def _create_whisper_model() -> _WhisperModel:
+def _create_gemini_runtime() -> _GeminiRuntime:
     try:
-        from faster_whisper import WhisperModel
+        from dotenv import load_dotenv
+        from google import genai
+        from google.genai import types
     except ImportError as error:
-        raise RuntimeError(
-            "Faster-Whisper is unavailable. Install the project requirements with "
+        raise _MissingGeminiDependenciesError(
+            "Gemini dependencies are missing. Run "
             "'.venv\\Scripts\\python.exe -m pip install -r requirements.txt'."
         ) from error
 
-    cpu_threads = max(1, min(4, (os.cpu_count() or 2) // 2))
-    return WhisperModel(
-        MODEL_SIZE,
-        device="cpu",
-        compute_type="int8",
-        cpu_threads=cpu_threads,
+    env_file = Path(__file__).resolve().parents[1] / ".env"
+    load_dotenv(env_file, override=False)
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key or not api_key.strip():
+        raise _MissingApiKeyError(
+            "GEMINI_API_KEY is missing. Add it to the project .env file and restart."
+        )
+
+    client = genai.Client(
+        api_key=api_key.strip(),
+        http_options=types.HttpOptions(api_version=GEMINI_API_VERSION),
     )
+    return _GeminiRuntime(client=client, types=types)
 
 
 def _normalized_words(text: str) -> list[str]:
@@ -89,6 +116,34 @@ def _normalized_words(text: str) -> list[str]:
         if normalized:
             words.append(normalized)
     return words
+
+
+def detect_transcript_language(text: str) -> str:
+    """Label transcript text by script, including mixed English/Persian."""
+    persian_characters = sum(
+        1
+        for character in text
+        if "\u0600" <= character <= "\u06ff"
+        or "\u0750" <= character <= "\u077f"
+        or "\u08a0" <= character <= "\u08ff"
+    )
+    english_characters = sum(
+        1 for character in text if character.isascii() and character.isalpha()
+    )
+    if persian_characters and english_characters:
+        return "Mixed (فارسی + English)"
+    if persian_characters:
+        return "Persian (فارسی)"
+    if english_characters:
+        return "English"
+    return "Undetermined"
+
+
+def _is_network_error(error: Exception) -> bool:
+    if isinstance(error, (TimeoutError, ConnectionError, OSError, asyncio.TimeoutError)):
+        return True
+    exception_name = type(error).__name__.upper()
+    return any(marker in exception_name for marker in NETWORK_ERROR_MARKERS)
 
 
 class TranscriptBuffer:
@@ -158,35 +213,44 @@ class TranscriptBuffer:
 
 
 class TranscriptionService(QObject):
-    """Keep model work on a worker thread and expose a bounded lecture history."""
+    """Stream selected microphone audio to the Gemini Live transcription API."""
 
     status_changed = Signal(str, str)
     language_changed = Signal(str)
     segment_ready = Signal(object)
     model_ready = Signal()
+    usage_changed = Signal(str)
     error_occurred = Signal(str)
 
     def __init__(
         self,
         audio_source: _AudioSource,
-        model_factory: Callable[[], _WhisperModel] = _create_whisper_model,
+        client_factory: Callable[[], _GeminiRuntime] = _create_gemini_runtime,
     ) -> None:
         super().__init__()
         self._audio_source = audio_source
-        self._model_factory = model_factory
+        self._client_factory = client_factory
         self._transcript = TranscriptBuffer()
         self._state_lock = Lock()
+        self._metrics_lock = Lock()
+        self._loop_lock = Lock()
         self._generation = 0
         self._sample_rate = 0
         self._capture_started_at = 0.0
         self._capture_active = False
         self._prepare_requested = False
         self._shutdown = Event()
-        self._wake = Event()
-        self._event_overflow = Event()
         self._events: Queue[tuple[str, tuple[object, ...]]] = Queue(
             maxsize=MAX_UI_EVENTS
         )
+        self._event_overflow = Event()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._control_event: asyncio.Event | None = None
+        self._session_task: asyncio.Task[bool] | None = None
+        self._audio_seconds_sent = 0.0
+        self._latest_latency_seconds: float | None = None
+        self._latest_reported_tokens: int | None = None
+        self._last_audio_sent_at = 0.0
 
         self._dispatch_timer = QTimer(self)
         self._dispatch_timer.setInterval(40)
@@ -195,21 +259,21 @@ class TranscriptionService(QObject):
 
         self._thread = Thread(
             target=self._run,
-            name="ClassroomAI-Transcription",
+            name="ClassroomAI-GeminiTranscription",
             daemon=True,
         )
         self._thread.start()
 
     def prepare(self) -> None:
-        """Load the speech model asynchronously, reusing it for later sessions."""
+        """Load the Gemini client asynchronously before opening the microphone."""
         with self._state_lock:
             self._prepare_requested = True
         self._post_event(
             "status",
             "Processing",
-            "Loading the local speech model. The first start may download it.",
+            "Preparing Gemini Live transcription. Microphone audio is sent to Google.",
         )
-        self._wake.set()
+        self._wake_loop()
 
     def start_capture(self, sample_rate: int) -> None:
         if sample_rate <= 0:
@@ -220,22 +284,22 @@ class TranscriptionService(QObject):
             self._sample_rate = sample_rate
             self._capture_started_at = time()
             self._capture_active = True
-        self._post_event("status", "Listening", "Waiting for classroom speech.")
-        self._wake.set()
+        self._post_event("status", "Processing", "Connecting to Gemini Live.")
+        self._wake_loop()
 
     def pause_capture(self) -> None:
         with self._state_lock:
             self._generation += 1
             self._capture_active = False
         self._post_event("status", "Listening", "Microphone capture is paused.")
-        self._wake.set()
+        self._wake_loop(cancel_session=True)
 
     def stop_capture(self) -> None:
         with self._state_lock:
             self._generation += 1
             self._capture_active = False
         self._post_event("status", "Stopped", "Transcription stopped.")
-        self._wake.set()
+        self._wake_loop(cancel_session=True)
 
     def clear_transcript(self) -> None:
         self._transcript.clear()
@@ -244,14 +308,14 @@ class TranscriptionService(QObject):
             if self._capture_active:
                 self._capture_started_at = time()
         self._post_event("transcript_cleared")
-        self._wake.set()
+        self._wake_loop(cancel_session=True)
 
     def get_recent_transcript(self) -> tuple[TranscriptSegment, ...]:
-        """Return recent segments for future contextual-answer components."""
+        """Return recent finalized segments for future contextual-answer work."""
         return self._transcript.recent()
 
     def get_recent_transcript_text(self) -> str:
-        """Return recent lecture content with timestamps and language labels."""
+        """Return recent lecture text with timestamps and language labels."""
         return self._transcript.formatted()
 
     def shutdown(self) -> None:
@@ -259,8 +323,33 @@ class TranscriptionService(QObject):
             self._generation += 1
             self._capture_active = False
         self._shutdown.set()
-        self._wake.set()
+        self._wake_loop(cancel_session=True)
         self._dispatch_timer.stop()
+        if self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+            if self._thread.is_alive():
+                self.error_occurred.emit(
+                    "Gemini transcription worker did not stop cleanly."
+                )
+
+    def _wake_loop(self, cancel_session: bool = False) -> None:
+        with self._loop_lock:
+            loop = self._loop
+        if loop is None or not loop.is_running():
+            return
+
+        def wake() -> None:
+            if self._control_event is not None:
+                self._control_event.set()
+            task = self._session_task
+            if cancel_session and task is not None and not task.done():
+                task.cancel()
+
+        try:
+            loop.call_soon_threadsafe(wake)
+        except RuntimeError:
+            if not self._shutdown.is_set():
+                self._post_event("error", "Gemini event loop is not available.")
 
     def _post_event(self, name: str, *arguments: object) -> None:
         try:
@@ -283,6 +372,8 @@ class TranscriptionService(QObject):
                 self.segment_ready.emit(*arguments)
             elif name == "model_ready":
                 self.model_ready.emit()
+            elif name == "usage":
+                self.usage_changed.emit(*arguments)
             elif name == "error":
                 self.error_occurred.emit(*arguments)
             elif name == "transcript_cleared":
@@ -291,154 +382,416 @@ class TranscriptionService(QObject):
         if self._event_overflow.is_set():
             self._event_overflow.clear()
             self.error_occurred.emit(
-                "Transcription updates could not be displayed because the UI "
-                "event queue filled."
+                "Gemini transcription updates could not be displayed because "
+                "the UI event queue filled."
             )
 
     def _run(self) -> None:
-        model: _WhisperModel | None = None
-        active_generation = -1
-        audio_buffer = np.empty(0, dtype=np.float32)
-        buffer_started_at = 0.0
+        try:
+            asyncio.run(self._run_async())
+        except Exception as error:
+            self._fail(self._describe_api_error(error))
+        finally:
+            with self._loop_lock:
+                self._loop = None
 
-        while not self._shutdown.is_set():
-            with self._state_lock:
-                should_prepare = self._prepare_requested and model is None
-                if should_prepare:
-                    self._prepare_requested = False
+    async def _run_async(self) -> None:
+        loop = asyncio.get_running_loop()
+        with self._loop_lock:
+            self._loop = loop
+        self._control_event = asyncio.Event()
+        runtime: _GeminiRuntime | None = None
+        session_task: asyncio.Task[bool] | None = None
+        session_generation = -1
+        retry_delay = RETRY_INITIAL_SECONDS
+        reconnecting = False
 
-            if should_prepare:
-                try:
-                    model = self._model_factory()
-                except Exception as error:
-                    message = (
-                        f"Could not load the local speech model: {error} "
-                        "Check internet access for the first model download and "
-                        "ensure sufficient free disk space."
-                    )
-                    self._fail(message)
-                    continue
+        try:
+            while not self._shutdown.is_set():
                 with self._state_lock:
-                    self._prepare_requested = False
-                self._post_event("model_ready")
+                    should_prepare = self._prepare_requested and runtime is None
+                    if should_prepare:
+                        self._prepare_requested = False
 
-            with self._state_lock:
-                capture_active = self._capture_active
-                generation = self._generation
-                sample_rate = self._sample_rate
+                if should_prepare:
+                    try:
+                        runtime = await asyncio.to_thread(self._client_factory)
+                    except Exception as error:
+                        self._fail(self._describe_api_error(error))
+                        continue
+                    if self._shutdown.is_set():
+                        break
+                    self._post_event("model_ready")
 
-            if not capture_active or model is None:
-                active_generation = -1
-                audio_buffer = np.empty(0, dtype=np.float32)
-                self._wake.wait(0.1)
-                self._wake.clear()
-                continue
+                with self._state_lock:
+                    active = self._capture_active
+                    generation = self._generation
+                    sample_rate = self._sample_rate
 
-            if generation != active_generation:
-                active_generation = generation
-                audio_buffer = np.empty(0, dtype=np.float32)
-
-            captured_chunk = self._audio_source.get_timestamped_capture_chunk(
-                timeout=0.1
-            )
-            if captured_chunk is None:
-                continue
-
-            samples, captured_at = captured_chunk
-            if samples.size == 0:
-                continue
-            with self._state_lock:
-                capture_active = self._capture_active
-                current_generation = self._generation
-                sample_rate = self._sample_rate
-                capture_started_at = self._capture_started_at
-            if not capture_active or captured_at < capture_started_at:
-                continue
-            if current_generation != generation:
-                generation = current_generation
-                active_generation = current_generation
-                audio_buffer = np.empty(0, dtype=np.float32)
-            elif audio_buffer.size:
-                expected_chunk_time = (
-                    buffer_started_at + audio_buffer.size / sample_rate
-                )
-                if captured_at - expected_chunk_time > 0.25:
-                    audio_buffer = np.empty(0, dtype=np.float32)
-            if audio_buffer.size == 0:
-                buffer_started_at = captured_at
-            audio_buffer = np.concatenate((audio_buffer, samples))
-            window_frames = sample_rate * SAMPLE_WINDOW_SECONDS
-            if audio_buffer.size < window_frames:
-                continue
-
-            audio_window = np.ascontiguousarray(audio_buffer[:window_frames])
-            audio_buffer = audio_buffer[window_frames:]
-            window_started_at = buffer_started_at
-            buffer_started_at += SAMPLE_WINDOW_SECONDS
-
-            with self._state_lock:
-                still_current = (
-                    self._capture_active and self._generation == generation
-                )
-            if not still_current:
-                continue
-
-            if float(np.sqrt(np.mean(np.square(audio_window)))) < SILENCE_RMS_THRESHOLD:
-                self._post_event(
-                    "status",
-                    "Listening",
-                    "Waiting for classroom speech.",
-                )
-                continue
-
-            self._post_event("status", "Processing", "Transcribing audio locally.")
-            try:
-                segments, info = model.transcribe(
-                    audio_window,
-                    language=None,
-                    beam_size=5,
-                    vad_filter=True,
-                    vad_parameters={"min_silence_duration_ms": 500},
-                    condition_on_previous_text=False,
-                )
-                recognized_segments = tuple(segments)
-            except Exception as error:
-                self._fail(f"Speech transcription failed: {error}")
-                continue
-
-            with self._state_lock:
-                still_current = (
-                    self._capture_active and self._generation == generation
-                )
-                if still_current:
-                    language = self._language_name(info.language)
-                    self._post_event("language", language)
-                    for segment in recognized_segments:
-                        text = segment.text.strip()
-                        if not text:
-                            continue
-                        timestamp = datetime.fromtimestamp(
-                            window_started_at + max(0.0, segment.start),
-                            tz=timezone.utc,
+                if active and runtime is not None and session_task is None:
+                    if reconnecting:
+                        await asyncio.to_thread(self._discard_queued_audio)
+                    reconnecting = False
+                    session_generation = generation
+                    self._post_event(
+                        "status",
+                        "Processing",
+                        "Connecting to Gemini Live transcription.",
+                    )
+                    session_task = asyncio.create_task(
+                        self._run_live_session(
+                            runtime,
+                            generation,
+                            sample_rate,
                         )
-                        transcript_segment = self._transcript.add(
-                            TranscriptSegment(
-                                timestamp=timestamp,
-                                language=language,
-                                text=text,
+                    )
+                    with self._loop_lock:
+                        self._session_task = session_task
+
+                if session_task is not None:
+                    done, _ = await asyncio.wait({session_task}, timeout=0.1)
+                    if not done:
+                        continue
+                    try:
+                        rotated = session_task.result()
+                        retry_delay = RETRY_INITIAL_SECONDS
+                        with self._state_lock:
+                            still_active = (
+                                self._capture_active
+                                and self._generation == session_generation
                             )
-                        )
-                        if transcript_segment is not None:
-                            self._post_event("segment", transcript_segment)
-                    self._post_event("status", "Listening", "Listening for speech.")
+                        if still_active and rotated:
+                            self._post_event(
+                                "status",
+                                "Processing",
+                                "Refreshing the Gemini Live session.",
+                            )
+                        elif still_active:
+                            raise ConnectionError(
+                                "Gemini closed the transcription session."
+                            )
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception as error:
+                        with self._state_lock:
+                            still_active = (
+                                self._capture_active
+                                and self._generation == session_generation
+                            )
+                        if still_active and self._is_retryable(error):
+                            description = self._describe_api_error(error)
+                            self._post_event(
+                                "status",
+                                "Processing",
+                                f"{description} Retrying in {retry_delay:g} seconds.",
+                            )
+                            reconnecting = True
+                            await asyncio.to_thread(self._discard_queued_audio)
+                            await self._wait_for_control(retry_delay)
+                            retry_delay = min(retry_delay * 2, RETRY_MAX_SECONDS)
+                        elif still_active:
+                            self._fail(self._describe_api_error(error))
+                    finally:
+                        session_task = None
+                        with self._loop_lock:
+                            self._session_task = None
+                    continue
+
+                await self._wait_for_control(0.1)
+        finally:
+            if session_task is not None and not session_task.done():
+                session_task.cancel()
+                await asyncio.gather(session_task, return_exceptions=True)
+            if runtime is not None:
+                await runtime.client.aio.aclose()
+
+    async def _run_live_session(
+        self,
+        runtime: _GeminiRuntime,
+        generation: int,
+        sample_rate: int,
+    ) -> bool:
+        config = runtime.types.LiveConnectConfig(
+            response_modalities=["TEXT"],
+            input_audio_transcription=runtime.types.AudioTranscriptionConfig(
+                language_codes=[],
+                mode="VERBATIM",
+            ),
+        )
+        self._post_event(
+            "status",
+            "Processing",
+            "Opening Gemini Live transcription session.",
+        )
+        async with runtime.client.aio.live.connect(
+            model=GEMINI_MODEL,
+            config=config,
+        ) as session:
+            self._post_event("status", "Listening", "Streaming microphone audio to Gemini.")
+            sender = asyncio.create_task(
+                self._send_audio(session, generation, sample_rate, runtime.types)
+            )
+            receiver = asyncio.create_task(
+                self._receive_transcripts(session, generation)
+            )
+            session_started_at = monotonic()
+            try:
+                while self._is_current(generation):
+                    remaining = LIVE_SESSION_SECONDS - (
+                        monotonic() - session_started_at
+                    )
+                    if remaining <= 0:
+                        sender.cancel()
+                        await asyncio.gather(sender, return_exceptions=True)
+                        if self._is_current(generation):
+                            await session.send_realtime_input(audio_stream_end=True)
+                            await asyncio.sleep(0.75)
+                            return True
+                        return False
+
+                    done, _ = await asyncio.wait(
+                        {sender, receiver},
+                        timeout=min(0.1, remaining),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if not done:
+                        continue
+                    if not self._is_current(generation):
+                        return False
+                    for task in done:
+                        if task.cancelled():
+                            continue
+                        error = task.exception()
+                        if error is not None:
+                            raise error
+                    raise ConnectionError(
+                        "Gemini ended the live transcription stream."
+                    )
+            finally:
+                for task in (sender, receiver):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(sender, receiver, return_exceptions=True)
+            return False
+
+    async def _send_audio(
+        self,
+        session: _LiveSession,
+        generation: int,
+        sample_rate: int,
+        google_types: Any,
+    ) -> None:
+        pending_audio = np.empty(0, dtype=np.float32)
+        while self._is_current(generation):
+            captured_chunk = await asyncio.to_thread(
+                self._audio_source.get_timestamped_capture_chunk,
+                0.1,
+            )
+            if not self._is_current(generation) or captured_chunk is None:
+                continue
+            samples, captured_at = captured_chunk
+            with self._state_lock:
+                capture_started_at = self._capture_started_at
+                current_sample_rate = self._sample_rate
+            if captured_at < capture_started_at or samples.size == 0:
+                continue
+
+            converted = self._resample_to_gemini_rate(
+                samples,
+                current_sample_rate or sample_rate,
+            )
+            pending_audio = np.concatenate((pending_audio, converted))
+            while pending_audio.size >= AUDIO_BATCH_FRAMES:
+                if not self._is_current(generation):
+                    return
+                audio_frames = pending_audio[:AUDIO_BATCH_FRAMES]
+                pending_audio = pending_audio[AUDIO_BATCH_FRAMES:]
+                pcm_audio = self._to_pcm16(audio_frames)
+                await session.send_realtime_input(
+                    audio=google_types.Blob(
+                        data=pcm_audio,
+                        mime_type=f"audio/pcm;rate={GEMINI_SAMPLE_RATE}",
+                    )
+                )
+                self._record_audio_sent(AUDIO_BATCH_FRAMES)
+
+    async def _receive_transcripts(
+        self,
+        session: _LiveSession,
+        generation: int,
+    ) -> None:
+        async for response in session.receive():
+            if not self._is_current(generation):
+                return
+            self._record_response_usage(response)
+            content = getattr(response, "server_content", None)
+            transcription = (
+                getattr(content, "input_transcription", None)
+                if content is not None
+                else None
+            )
+            if transcription is None:
+                continue
+            text = str(getattr(transcription, "text", "") or "").strip()
+            if not text:
+                continue
+
+            language = detect_transcript_language(text)
+            segment = self._transcript.add(
+                TranscriptSegment(
+                    timestamp=datetime.now(timezone.utc),
+                    language=language,
+                    text=text,
+                )
+            )
+            if segment is not None:
+                self._post_event("language", language)
+                self._post_event("segment", segment)
+            self._record_transcript_latency()
 
     @staticmethod
-    def _language_name(language_code: str) -> str:
-        known_languages = {
-            "en": "English",
-            "fa": "Persian (فارسی)",
-        }
-        return known_languages.get(language_code, language_code.upper())
+    def _resample_to_gemini_rate(
+        samples: np.ndarray,
+        source_rate: int,
+    ) -> np.ndarray:
+        audio = np.asarray(samples, dtype=np.float32).reshape(-1)
+        if source_rate <= 0:
+            raise ValueError("The microphone sample rate must be positive.")
+        if source_rate == GEMINI_SAMPLE_RATE:
+            return audio
+        divisor = gcd(source_rate, GEMINI_SAMPLE_RATE)
+        return resample_poly(
+            audio,
+            GEMINI_SAMPLE_RATE // divisor,
+            source_rate // divisor,
+        ).astype(np.float32, copy=False)
+
+    @staticmethod
+    def _to_pcm16(samples: np.ndarray) -> bytes:
+        clean_audio = np.nan_to_num(
+            samples,
+            copy=True,
+            nan=0.0,
+            posinf=1.0,
+            neginf=-1.0,
+        )
+        pcm16 = (np.clip(clean_audio, -1.0, 1.0) * 32767).astype("<i2")
+        return pcm16.tobytes()
+
+    def _record_audio_sent(self, frame_count: int) -> None:
+        with self._metrics_lock:
+            self._audio_seconds_sent += frame_count / GEMINI_SAMPLE_RATE
+            self._last_audio_sent_at = monotonic()
+        self._publish_usage()
+
+    def _record_transcript_latency(self) -> None:
+        with self._metrics_lock:
+            if self._last_audio_sent_at:
+                self._latest_latency_seconds = max(
+                    0.0,
+                    monotonic() - self._last_audio_sent_at,
+                )
+        self._publish_usage()
+
+    def _record_response_usage(self, response: object) -> None:
+        usage = getattr(response, "usage_metadata", None)
+        if usage is None:
+            return
+        token_count = getattr(usage, "total_token_count", None)
+        if token_count is not None:
+            with self._metrics_lock:
+                self._latest_reported_tokens = int(token_count)
+            self._publish_usage()
+
+    def _publish_usage(self) -> None:
+        with self._metrics_lock:
+            audio_minutes = self._audio_seconds_sent / 60
+            estimate = audio_minutes * ESTIMATED_COST_PER_AUDIO_MINUTE
+            latency = self._latest_latency_seconds
+            tokens = self._latest_reported_tokens
+        latency_text = f"{latency:.1f}s" if latency is not None else "—"
+        token_text = f"{tokens:,} reported tokens" if tokens is not None else "tokens n/a"
+        self._post_event(
+            "usage",
+            f"Audio sent {audio_minutes:.1f} min · estimated ${estimate:.4f} · "
+            f"final latency {latency_text} · {token_text}",
+        )
+
+    def _discard_queued_audio(self) -> None:
+        while self._audio_source.get_timestamped_capture_chunk(timeout=0.0) is not None:
+            pass
+
+    async def _wait_for_control(self, timeout: float) -> None:
+        control_event = self._control_event
+        if control_event is None:
+            await asyncio.sleep(timeout)
+            return
+        try:
+            await asyncio.wait_for(control_event.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            control_event.clear()
+
+    def _is_current(self, generation: int) -> bool:
+        with self._state_lock:
+            return (
+                self._capture_active
+                and self._generation == generation
+                and not self._shutdown.is_set()
+            )
+
+    @staticmethod
+    def _error_code(error: Exception) -> str:
+        code = getattr(error, "code", None) or getattr(error, "status_code", None)
+        return str(code or "")
+
+    @classmethod
+    def _is_retryable(cls, error: Exception) -> bool:
+        code = cls._error_code(error).upper()
+        message = str(error).upper()
+        if any(value in code or value in message for value in (
+            "429",
+            "408",
+            "500",
+            "502",
+            "503",
+            "504",
+            "RESOURCE_EXHAUSTED",
+            "UNAVAILABLE",
+            "RATE_LIMIT",
+        )):
+            return True
+        return _is_network_error(error)
+
+    @classmethod
+    def _describe_api_error(cls, error: Exception) -> str:
+        code = cls._error_code(error).upper()
+        if isinstance(error, _MissingApiKeyError):
+            return "GEMINI_API_KEY is missing. Add it to the project .env file."
+        if isinstance(error, _MissingGeminiDependenciesError):
+            return (
+                "Gemini dependencies are missing. Run "
+                "'.venv\\Scripts\\python.exe -m pip install -r requirements.txt'."
+            )
+        if "429" in code or "RESOURCE_EXHAUSTED" in code or "RATE_LIMIT" in code:
+            return "Gemini quota or rate limit reached. Check the API quota."
+        if "401" in code or "403" in code or "PERMISSION_DENIED" in code:
+            return "Gemini rejected the API key. Check GEMINI_API_KEY in .env."
+        if "404" in code or "NOT_FOUND" in code:
+            return (
+                f"Gemini model {GEMINI_MODEL} or Live API was not found for this key."
+            )
+        if "400" in code or "INVALID_ARGUMENT" in code:
+            return (
+                "Gemini rejected the Live transcription configuration (status 400). "
+                "Check model access and API version."
+            )
+        if _is_network_error(error):
+            return "Gemini network connection failed. Check internet access and retry."
+        if code:
+            return f"Gemini Live API error (status {code})."
+        return f"Gemini Live API error ({type(error).__name__})."
 
     def _fail(self, message: str) -> None:
         with self._state_lock:
@@ -447,4 +800,4 @@ class TranscriptionService(QObject):
             self._prepare_requested = False
         self._post_event("error", message)
         self._post_event("status", "Error", message)
-        self._wake.set()
+        self._wake_loop(cancel_session=True)

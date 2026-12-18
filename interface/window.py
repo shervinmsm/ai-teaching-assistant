@@ -117,7 +117,8 @@ class MainWindow(QMainWindow):
         self.listen_button = QPushButton("Start listening")
         self.listen_button.setObjectName("listenButton")
         self.listen_button.setToolTip(
-            "Capture short in-memory audio chunks; no audio is saved to disk."
+            "Starting sends selected microphone audio to Google's Gemini Live API "
+            "for transcription. This app does not save audio to disk."
         )
         self.listen_button.clicked.connect(self._toggle_listening)
         self.test_output_button = QPushButton("Test output tone")
@@ -139,10 +140,18 @@ class MainWindow(QMainWindow):
         self.transcription_status_label = QLabel("Stopped")
         self.transcription_status_label.setObjectName("transcriptionStatusLabel")
         self.transcription_detail_label = QLabel(
-            "Start listening to begin local speech recognition."
+            "Start listening to stream microphone audio to Gemini for transcription."
         )
         self.transcription_detail_label.setObjectName("transcriptionDetailLabel")
         self.transcription_detail_label.setWordWrap(True)
+        self.transcription_usage_label = QLabel("Gemini usage: —")
+        self.transcription_usage_label.setObjectName("transcriptionUsageLabel")
+        self.transcription_usage_label.setWordWrap(True)
+        self.transcription_usage_label.setToolTip(
+            "Approximate paid-tier estimate based on $0.0064 per audio minute. "
+            "Actual billing depends on your Google AI plan. Token counts are shown "
+            "when the API reports them."
+        )
         self.transcription_language_label = QLabel("Detected language: —")
         self.transcription_language_label.setObjectName(
             "transcriptionLanguageLabel"
@@ -208,6 +217,9 @@ class MainWindow(QMainWindow):
         )
         self.transcription_service.error_occurred.connect(
             self._transcription_failed
+        )
+        self.transcription_service.usage_changed.connect(
+            self._transcription_usage_changed
         )
         self._startup_retry_timer = QTimer(self)
         self._startup_retry_timer.setInterval(350)
@@ -302,10 +314,12 @@ class MainWindow(QMainWindow):
         transcription_header.addWidget(self.clear_transcript_button)
         transcription_layout.addLayout(transcription_header)
         transcription_layout.addWidget(self.transcription_detail_label)
+        transcription_layout.addWidget(self.transcription_usage_label)
         transcription_layout.addWidget(self.transcription_view)
 
         phase_note = QLabel(
-            "Speech is transcribed locally. Short audio buffers are never saved."
+            "Microphone audio is streamed to Google's Gemini Live API for "
+            "transcription. ClassroomAI does not save audio to disk."
         )
         phase_note.setWordWrap(True)
         phase_note.setStyleSheet(
@@ -337,6 +351,7 @@ class MainWindow(QMainWindow):
             "QLabel { color: #344054; }"
             "#transcriptionStatusLabel { font-weight: 600; }"
             "#transcriptionDetailLabel { color: #475467; font-size: 9pt; }"
+            "#transcriptionUsageLabel { color: #475467; font-size: 8pt; }"
             "QComboBox, QPushButton { min-height: 38px; padding: 0 12px; "
             "font-size: 10pt; }"
             "QComboBox { color: #101828; background: #ffffff; "
@@ -589,6 +604,9 @@ class MainWindow(QMainWindow):
         self.transcription_language_label.setText(
             f"Detected language: {language}"
         )
+
+    def _transcription_usage_changed(self, usage: str) -> None:
+        self.transcription_usage_label.setText(usage)
 
     def _transcription_segment_ready(self, segment: object) -> None:
         if segment is None:

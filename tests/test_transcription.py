@@ -4,18 +4,32 @@ import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from collections.abc import Callable
+import asyncio
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from queue import Empty, Queue
 from threading import Event
 from time import monotonic, sleep, time
+from types import SimpleNamespace
 import unittest
 
 import numpy as np
+from google.genai import types
 from PySide6.QtWidgets import QApplication
 
-from audio.transcription import TranscriptBuffer, TranscriptSegment, TranscriptionService
+from audio.transcription import (
+    AUDIO_BATCH_FRAMES,
+    GEMINI_MODEL,
+    GEMINI_SAMPLE_RATE,
+    TranscriptBuffer,
+    TranscriptSegment,
+    TranscriptionService,
+    _GeminiRuntime,
+    _MissingApiKeyError,
+    _MissingGeminiDependenciesError,
+    detect_transcript_language,
+)
 
 
 class _FakeAudioSource:
@@ -33,40 +47,111 @@ class _FakeAudioSource:
 
 
 @dataclass
-class _FakeSegment:
-    start: float
-    text: str
+class _FakeAudioBlob:
+    data: bytes
+    mime_type: str
 
 
-@dataclass
-class _FakeInfo:
-    language: str
+class _FakeLiveSession:
+    def __init__(self, transcript: str) -> None:
+        self.transcript = transcript
+        self.audio_chunks: list[_FakeAudioBlob] = []
+        self.responses: asyncio.Queue[object] = asyncio.Queue()
+        self.closed = False
 
-
-class _FakeWhisperModel:
-    def __init__(self) -> None:
-        self.calls = 0
-
-    def transcribe(
+    async def send_realtime_input(
         self,
-        audio: np.ndarray,
         *,
-        language: str | None,
-        beam_size: int,
-        vad_filter: bool,
-        vad_parameters: dict[str, int],
-        condition_on_previous_text: bool,
-    ) -> tuple[list[_FakeSegment], _FakeInfo]:
-        del audio, language, beam_size, vad_filter, vad_parameters
-        del condition_on_previous_text
-        self.calls += 1
-        if self.calls % 2:
-            return [_FakeSegment(start=0.2, text="Hello from class.")], _FakeInfo(
-                language="en"
+        audio: _FakeAudioBlob | None = None,
+        audio_stream_end: bool | None = None,
+    ) -> None:
+        del audio_stream_end
+        if audio is None:
+            return
+        self.audio_chunks.append(audio)
+        if len(self.audio_chunks) == 1:
+            await self.responses.put(
+                SimpleNamespace(
+                    server_content=SimpleNamespace(
+                        input_transcription=SimpleNamespace(text=self.transcript)
+                    ),
+                    usage_metadata=SimpleNamespace(total_token_count=42),
+                )
             )
-        return [_FakeSegment(start=0.3, text="سلام کلاس.")], _FakeInfo(
-            language="fa"
-        )
+
+    async def receive(self) -> AsyncIterator[object]:
+        while True:
+            try:
+                response = await asyncio.wait_for(self.responses.get(), timeout=0.05)
+            except asyncio.TimeoutError:
+                if self.closed:
+                    return
+                continue
+            yield response
+
+
+class _FakeLiveConnection:
+    def __init__(self, session: _FakeLiveSession) -> None:
+        self.session = session
+
+    async def __aenter__(self) -> _FakeLiveSession:
+        return self.session
+
+    async def __aexit__(
+        self,
+        exception_type: object,
+        exception: object,
+        traceback: object,
+    ) -> None:
+        del exception_type, exception, traceback
+        self.session.closed = True
+
+
+class _FakeQuotaError(Exception):
+    code = 429
+
+
+class _FakeLiveApi:
+    def __init__(
+        self,
+        transcripts: tuple[str, ...],
+        fail_first_connection: bool = False,
+    ) -> None:
+        self.transcripts = transcripts
+        self.fail_first_connection = fail_first_connection
+        self.failure_sent = False
+        self.sessions: list[_FakeLiveSession] = []
+
+    def connect(self, *, model: str, config: object) -> _FakeLiveConnection:
+        if model != GEMINI_MODEL:
+            raise AssertionError(f"Unexpected Gemini model: {model}")
+        if getattr(config, "response_modalities", None) != [types.Modality.TEXT]:
+            raise AssertionError("Gemini must return text only.")
+        audio_config = getattr(config, "input_audio_transcription", None)
+        if audio_config is None or audio_config.language_codes != []:
+            raise AssertionError("Gemini must automatically detect speech language.")
+        if audio_config.mode != types.AudioTranscriptionConfigMode.VERBATIM:
+            raise AssertionError("Gemini transcription must use verbatim segments.")
+        if self.fail_first_connection and not self.failure_sent:
+            self.failure_sent = True
+            raise _FakeQuotaError("RESOURCE_EXHAUSTED")
+        transcript = self.transcripts[min(len(self.sessions), len(self.transcripts) - 1)]
+        session = _FakeLiveSession(transcript)
+        self.sessions.append(session)
+        return _FakeLiveConnection(session)
+
+
+class _FakeClient:
+    def __init__(
+        self,
+        transcripts: tuple[str, ...],
+        fail_first_connection: bool = False,
+    ) -> None:
+        self.live_api = _FakeLiveApi(transcripts, fail_first_connection)
+        self.aio = SimpleNamespace(live=self.live_api, aclose=self.aclose)
+
+    async def aclose(self) -> None:
+        return None
 
 
 class TranscriptBufferTests(unittest.TestCase):
@@ -120,17 +205,40 @@ class TranscriptBufferTests(unittest.TestCase):
             ["Segment 1.", "Segment 2."],
         )
 
+    def test_detects_english_persian_and_mixed_text(self) -> None:
+        self.assertEqual(detect_transcript_language("Hello, class."), "English")
+        self.assertEqual(detect_transcript_language("سلام کلاس."), "Persian (فارسی)")
+        self.assertEqual(
+            detect_transcript_language("سلام class."),
+            "Mixed (فارسی + English)",
+        )
+
 
 class TranscriptionServiceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.application = QApplication.instance() or QApplication([])
 
-    def test_detects_language_switch_and_can_restart_capture(self) -> None:
+    def _create_client_factory(
+        self,
+        transcripts: tuple[str, ...],
+        fail_first_connection: bool = False,
+    ) -> tuple[Callable[[], _GeminiRuntime], _FakeClient]:
+        client = _FakeClient(transcripts, fail_first_connection)
+        runtime = _GeminiRuntime(
+            client=client,
+            types=types,
+        )
+        return lambda: runtime, client
+
+    def test_streams_english_and_persian_then_restarts(self) -> None:
         source = _FakeAudioSource()
-        model = _FakeWhisperModel()
-        service = TranscriptionService(source, model_factory=lambda: model)
+        client_factory, client = self._create_client_factory(
+            ("Hello from class.", "سلام کلاس.")
+        )
+        service = TranscriptionService(source, client_factory=client_factory)
         segments: list[TranscriptSegment] = []
+        usage_updates: list[str] = []
         model_ready = Event()
         stopped = Event()
         service.segment_ready.connect(
@@ -138,6 +246,7 @@ class TranscriptionServiceTests(unittest.TestCase):
             if isinstance(segment, TranscriptSegment)
             else None
         )
+        service.usage_changed.connect(usage_updates.append)
         service.model_ready.connect(model_ready.set)
 
         def capture_stopped_status(status: str, detail: str) -> None:
@@ -151,53 +260,150 @@ class TranscriptionServiceTests(unittest.TestCase):
             service.prepare()
             self.assertTrue(self._wait_until(model_ready.is_set))
 
-            for expected_language, expected_text in (
-                ("English", "Hello from class."),
-                ("Persian (فارسی)", "سلام کلاس."),
-            ):
-                service.start_capture(16_000)
-                source.chunks.put(
-                    (np.full(80_000, 0.1, dtype=np.float32), time())
+            service.start_capture(GEMINI_SAMPLE_RATE)
+            self._push_audio(source)
+            self.assertTrue(self._wait_until(lambda: len(segments) == 1))
+            self.assertEqual(segments[0].language, "English")
+            self.assertEqual(segments[0].text, "Hello from class.")
+            self.assertTrue(
+                self._wait_until(
+                    lambda: bool(client.live_api.sessions)
+                    and bool(client.live_api.sessions[0].audio_chunks)
                 )
-                self.assertTrue(
-                    self._wait_until(
-                        lambda: len(segments) >= (
-                            1 if expected_language == "English" else 2
-                        )
-                    )
+            )
+            audio_blob = client.live_api.sessions[0].audio_chunks[0]
+            self.assertEqual(audio_blob.mime_type, "audio/pcm;rate=16000")
+            self.assertEqual(len(audio_blob.data), AUDIO_BATCH_FRAMES * 2)
+            self.assertTrue(self._wait_until(lambda: bool(usage_updates)))
+            self.assertIn("estimated $", usage_updates[-1])
+
+            service.pause_capture()
+            self.assertTrue(
+                self._wait_until(lambda: client.live_api.sessions[0].closed)
+            )
+            sent_before_pause = len(client.live_api.sessions[0].audio_chunks)
+            self._push_audio(source)
+            sleep(0.15)
+            self.assertEqual(
+                len(client.live_api.sessions[0].audio_chunks),
+                sent_before_pause,
+            )
+
+            service.start_capture(GEMINI_SAMPLE_RATE)
+            self._push_audio(source)
+            self.assertTrue(self._wait_until(lambda: len(segments) == 2))
+            self.assertEqual(segments[1].language, "Persian (فارسی)")
+            self.assertEqual(segments[1].text, "سلام کلاس.")
+            self.assertTrue(
+                self._wait_until(
+                    lambda: len(client.live_api.sessions) >= 2
+                    and client.live_api.sessions[1].closed is False
                 )
-                self.assertEqual(segments[-1].language, expected_language)
-                self.assertEqual(segments[-1].text, expected_text)
-                self.assertIsNotNone(segments[-1].timestamp.tzinfo)
-                if expected_language == "English":
-                    service.stop_capture()
-                    self.assertTrue(self._wait_until(stopped.is_set))
-                    stopped.clear()
+            )
+            self.assertTrue(
+                self._wait_until(
+                    lambda: any("reported tokens" in update for update in usage_updates)
+                )
+            )
 
             service.stop_capture()
-            self.assertEqual(model.calls, 2)
+            self.assertTrue(self._wait_until(stopped.is_set))
             self.assertEqual(len(service.get_recent_transcript()), 2)
         finally:
             service.shutdown()
-            service._thread.join(timeout=2)
 
-    def test_model_load_errors_are_reported(self) -> None:
-        source = _FakeAudioSource()
-        service = TranscriptionService(
-            source,
-            model_factory=lambda: (_ for _ in ()).throw(RuntimeError("model load")),
+    def test_resamples_fallback_device_rate_to_gemini_format(self) -> None:
+        resampled = TranscriptionService._resample_to_gemini_rate(
+            np.zeros(48_000, dtype=np.float32),
+            48_000,
         )
+        self.assertEqual(resampled.size, GEMINI_SAMPLE_RATE)
+        self.assertEqual(
+            len(TranscriptionService._to_pcm16(resampled)),
+            GEMINI_SAMPLE_RATE * 2,
+        )
+
+    def test_quota_errors_retry_without_sending_queued_audio(self) -> None:
+        source = _FakeAudioSource()
+        client_factory, client = self._create_client_factory(
+            ("Recovered after retry.",),
+            fail_first_connection=True,
+        )
+        service = TranscriptionService(source, client_factory=client_factory)
+        segments: list[TranscriptSegment] = []
+        statuses: list[str] = []
+        service.segment_ready.connect(
+            lambda segment: segments.append(segment)
+            if isinstance(segment, TranscriptSegment)
+            else None
+        )
+        service.status_changed.connect(
+            lambda status, detail: statuses.append(detail)
+            if status == "Processing"
+            else None
+        )
+        model_ready = Event()
+        service.model_ready.connect(model_ready.set)
+
+        try:
+            service.prepare()
+            self.assertTrue(self._wait_until(model_ready.is_set))
+            service.start_capture(GEMINI_SAMPLE_RATE)
+            self.assertTrue(
+                self._wait_until(
+                    lambda: any("quota or rate limit" in status for status in statuses)
+                )
+            )
+            self.assertTrue(
+                self._wait_until(lambda: len(client.live_api.sessions) == 1)
+            )
+            self._push_audio(source)
+            self.assertTrue(self._wait_until(lambda: len(segments) == 1, timeout=4.0))
+            self.assertEqual(segments[0].text, "Recovered after retry.")
+        finally:
+            service.stop_capture()
+            service.shutdown()
+
+    def test_missing_api_key_is_reported_without_revealing_a_secret(self) -> None:
+        source = _FakeAudioSource()
+
+        def fail_client_creation() -> _GeminiRuntime:
+            raise _MissingApiKeyError(
+                "GEMINI_API_KEY is missing. Add it to the project .env file."
+            )
+
+        service = TranscriptionService(source, client_factory=fail_client_creation)
         errors: list[str] = []
         service.error_occurred.connect(errors.append)
 
         try:
             service.prepare()
             self.assertTrue(self._wait_until(lambda: bool(errors)))
-            self.assertIn("model load", errors[0])
-            self.assertIn("internet access", errors[0])
+            self.assertIn("GEMINI_API_KEY", errors[0])
+            self.assertNotIn("secret", errors[0].lower())
         finally:
             service.shutdown()
-            service._thread.join(timeout=2)
+
+    def test_missing_gemini_sdk_dependencies_are_reported(self) -> None:
+        source = _FakeAudioSource()
+
+        def fail_client_creation() -> _GeminiRuntime:
+            raise _MissingGeminiDependenciesError("not shown")
+
+        service = TranscriptionService(source, client_factory=fail_client_creation)
+        errors: list[str] = []
+        service.error_occurred.connect(errors.append)
+
+        try:
+            service.prepare()
+            self.assertTrue(self._wait_until(lambda: bool(errors)))
+            self.assertIn("pip install -r requirements.txt", errors[0])
+        finally:
+            service.shutdown()
+
+    @staticmethod
+    def _push_audio(source: _FakeAudioSource) -> None:
+        source.chunks.put((np.full(AUDIO_BATCH_FRAMES, 0.1, dtype=np.float32), time()))
 
     def _wait_until(
         self,

@@ -57,6 +57,15 @@ class MainWindowLayoutTests(unittest.TestCase):
         finally:
             window.close()
 
+    def test_transcription_notice_discloses_gemini_audio_streaming(self) -> None:
+        window = MainWindow()
+        try:
+            self.assertIn("Gemini Live API", window.listen_button.toolTip())
+            self.assertIn("does not save audio", window.listen_button.toolTip())
+            self.assertIn("$0.0064", window.transcription_usage_label.toolTip())
+        finally:
+            window.close()
+
 
 if __name__ == "__main__":
     unittest.main()
