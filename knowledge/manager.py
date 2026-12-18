@@ -15,6 +15,8 @@ from knowledge.indexer import (
     DocumentChunk,
     DocumentIndexer,
     IndexSnapshot,
+    VisionIndexPlan,
+    VisionProgress,
 )
 from knowledge.search import LocalDocumentSearch, SearchMatch
 
@@ -29,6 +31,8 @@ class DocumentLibrary(QObject):
     matches_changed = Signal(object)
     status_changed = Signal(str)
     error_occurred = Signal(str)
+    vision_confirmation_requested = Signal(object)
+    vision_confirmation_pending = Signal(bool)
 
     def __init__(
         self,
@@ -50,6 +54,8 @@ class DocumentLibrary(QObject):
         self._matches: tuple[SearchMatch, ...] = ()
         self._search_generation = 0
         self._closed = Event()
+        self._pending_plan_lock = Lock()
+        self._pending_plan: VisionIndexPlan | None = None
 
     def get_relevant_passages(self) -> tuple[SearchMatch, ...]:
         """Return the latest retrieved passages for future assistant components."""
@@ -57,9 +63,35 @@ class DocumentLibrary(QObject):
             return self._matches
 
     def scan_documents(self) -> None:
-        """Index all PDFs currently in the configured documents folder."""
-        self._emit_status("Indexing course PDFs...")
+        """Check the library and request consent before sending scanned pages."""
+        with self._pending_plan_lock:
+            if self._pending_plan is not None:
+                self._emit_status("Waiting for confirmation to analyze PDF pages.")
+                return
+        self._emit_status("Checking course PDFs...")
         self._submit(self._index_directory)
+
+    def confirm_vision_indexing(
+        self,
+        plan: object,
+        approved: bool,
+    ) -> None:
+        """Continue a preflighted indexing run after the UI asks for consent."""
+        with self._pending_plan_lock:
+            pending_plan = self._pending_plan
+            if pending_plan is None or plan is not pending_plan:
+                self._emit(
+                    self.error_occurred.emit,
+                    "The PDF indexing confirmation is no longer current. Refresh the index.",
+                )
+                return
+            self._pending_plan = None
+        self._emit(self.vision_confirmation_pending.emit, False)
+        if approved:
+            self._emit_status("Analyzing confirmed PDF pages with Gemini...")
+        else:
+            self._emit_status("Gemini page analysis cancelled; using local text only.")
+        self._submit(lambda: self._run_index_plan(pending_plan, approved))
 
     def add_pdfs(self, source_paths: tuple[str, ...] | list[str]) -> None:
         """Copy selected PDFs into the library and index them in the background."""
@@ -93,7 +125,51 @@ class DocumentLibrary(QObject):
             for path in self.documents_directory.iterdir()
             if path.is_file() and path.suffix.casefold() == ".pdf"
         )
-        self._apply_snapshot(self._indexer.index_documents(pdf_paths))
+        plan = self._indexer.prepare_vision_index(pdf_paths)
+        if plan.uncached_pages:
+            with self._pending_plan_lock:
+                self._pending_plan = plan
+            self._emit(self.vision_confirmation_pending.emit, True)
+            self._emit_status(
+                f"Waiting for your approval to analyze "
+                f"{len(plan.uncached_pages)} uncached page(s) with Gemini."
+            )
+            self._emit(self.vision_confirmation_requested.emit, plan)
+            return
+        self._apply_snapshot(
+            self._indexer.index_documents(
+                pdf_paths,
+                vision_plan=plan,
+                progress_callback=self._vision_progress,
+            )
+        )
+
+    def _run_index_plan(
+        self,
+        plan: VisionIndexPlan,
+        approved: bool,
+    ) -> None:
+        self._apply_snapshot(
+            self._indexer.index_documents(
+                plan.pdf_paths,
+                vision_approved=approved,
+                vision_plan=plan,
+                progress_callback=self._vision_progress,
+            )
+        )
+
+    def _vision_progress(self, progress: VisionProgress) -> None:
+        cost_label = (
+            "estimated paid-tier cost"
+            if progress.cost_is_estimated
+            else "paid-tier cost estimate"
+        )
+        self._emit_status(
+            f"Gemini vision: {progress.completed_pages}/"
+            f"{progress.total_pages} page(s) analyzed · batch "
+            f"{progress.batch_number}/{progress.batch_count} · {cost_label} "
+            f"${progress.cost_usd:.4f}"
+        )
 
     def _add_pdfs(self, source_paths: tuple[str, ...] | list[str]) -> None:
         added = 0
@@ -246,6 +322,22 @@ def _snapshot_status(snapshot: IndexSnapshot) -> str:
     ]
     if ocr_pages:
         status += " · OCR required: " + "; ".join(ocr_pages)
+    if snapshot.vision_analyzed_count or snapshot.vision_reused_count:
+        status += (
+            f" · Gemini vision: {snapshot.vision_analyzed_count} analyzed, "
+            f"{snapshot.vision_reused_count} page cache hit(s)"
+        )
+        if snapshot.vision_analyzed_count:
+            cost_label = (
+                "estimated paid-tier cost"
+                if snapshot.vision_cost_is_estimated
+                else "paid-tier cost estimate"
+            )
+            status += (
+                f", {cost_label} ${snapshot.vision_cost_usd:.4f}"
+                f" ({snapshot.vision_input_tokens} input / "
+                f"{snapshot.vision_output_tokens} output tokens)"
+            )
     failed_documents = [
         document.name for document in snapshot.documents if document.error
     ]

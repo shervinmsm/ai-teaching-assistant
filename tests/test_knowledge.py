@@ -9,7 +9,7 @@ from pathlib import Path
 import tempfile
 from time import monotonic, sleep
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pymupdf
 from PySide6.QtWidgets import QApplication
@@ -19,6 +19,14 @@ from knowledge.indexer import DocumentChunk, DocumentIndexer, DocumentInfo
 from knowledge.manager import DocumentLibrary
 from knowledge.pdf_reader import extract_pdf_pages
 from knowledge.search import LocalDocumentSearch, tokenize
+from knowledge.vision import (
+    GeminiPageAnalyzer,
+    VISION_MODEL,
+    VISION_PROMPT,
+    VisionAnalysisError,
+    VisionPageAnalysis,
+    VisionPageCache,
+)
 
 PERSIAN_FONT = Path(r"C:\Windows\Fonts\arial.ttf")
 
@@ -289,6 +297,174 @@ class DocumentIndexAndSearchTests(unittest.TestCase):
         self.assertEqual(len(matches), 1)
 
 
+class GeminiVisionIndexTests(unittest.TestCase):
+    def test_scanned_page_requires_approval_then_caches_vision_search_content(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            path = root / "scanned-course.pdf"
+            _create_scanned_pdf(path)
+            analyzer = _FakeVisionAnalyzer()
+            page_cache = VisionPageCache(root / "vision-cache")
+            indexer = DocumentIndexer(
+                root / "index.json",
+                vision_cache=page_cache,
+                vision_analyzer_factory=lambda: analyzer,
+            )
+
+            plan = indexer.prepare_vision_index((path,))
+            self.assertEqual(len(plan.uncached_pages), 1)
+            self.assertGreater(plan.estimated_cost_usd, 0)
+            self.assertEqual(analyzer.calls, [])
+
+            snapshot = indexer.index_documents(
+                (path,),
+                vision_approved=True,
+                vision_plan=plan,
+            )
+            self.assertEqual(len(analyzer.calls), 1)
+            self.assertEqual(snapshot.vision_analyzed_count, 1)
+            self.assertEqual(snapshot.vision_input_tokens, 100)
+            self.assertEqual(snapshot.vision_output_tokens, 50)
+            self.assertEqual(snapshot.documents[0].vision_page_count, 1)
+            self.assertEqual(snapshot.documents[0].ocr_pages, ())
+            self.assertEqual(snapshot.chunks[0].document_name, path.name)
+            self.assertEqual(snapshot.chunks[0].page_number, 1)
+
+            search = LocalDocumentSearch()
+            matches = search.search("کلروفیل نور", snapshot.chunks)
+            self.assertEqual(matches[0].chunk.page_number, 1)
+            self.assertIn("Photosynthesis", matches[0].chunk.heading or "")
+            self.assertIn("Table with cells", matches[0].chunk.text)
+
+            second_indexer = DocumentIndexer(
+                root / "second-index.json",
+                vision_cache=page_cache,
+                vision_analyzer_factory=lambda: analyzer,
+            )
+            cached_plan = second_indexer.prepare_vision_index((path,))
+            self.assertEqual(cached_plan.uncached_pages, ())
+            self.assertEqual(cached_plan.cached_page_count, 1)
+            cached = second_indexer.index_documents(
+                (path,),
+                vision_plan=cached_plan,
+            )
+            self.assertEqual(cached.vision_reused_count, 1)
+            self.assertEqual(len(analyzer.calls), 1)
+
+    def test_declining_vision_does_not_send_pages_or_cache_an_incomplete_index(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            path = root / "scanned-course.pdf"
+            _create_scanned_pdf(path)
+            analyzer = _FakeVisionAnalyzer()
+            indexer = DocumentIndexer(
+                root / "index.json",
+                vision_cache=VisionPageCache(root / "vision-cache"),
+                vision_analyzer_factory=lambda: analyzer,
+            )
+            plan = indexer.prepare_vision_index((path,))
+
+            snapshot = indexer.index_documents(
+                (path,),
+                vision_plan=plan,
+                vision_approved=False,
+            )
+
+            self.assertEqual(analyzer.calls, [])
+            self.assertEqual(snapshot.documents[0].ocr_pages, (1,))
+            self.assertEqual(snapshot.chunks, ())
+            retry_plan = indexer.prepare_vision_index((path,))
+            self.assertEqual(len(retry_plan.uncached_pages), 1)
+
+    def test_document_library_waits_for_confirmation_before_analyzing(self) -> None:
+        app_instance = QApplication.instance()
+        application = (
+            app_instance
+            if isinstance(app_instance, QApplication)
+            else QApplication([])
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            documents_directory = root / "documents"
+            documents_directory.mkdir()
+            _create_scanned_pdf(documents_directory / "scanned.pdf")
+            analyzer = _FakeVisionAnalyzer()
+            library = DocumentLibrary(
+                documents_directory,
+                indexer=DocumentIndexer(
+                    root / "index.json",
+                    vision_cache=VisionPageCache(root / "vision-cache"),
+                    vision_analyzer_factory=lambda: analyzer,
+                ),
+            )
+            plans: list[object] = []
+            document_updates: list[tuple[object, ...]] = []
+            library.vision_confirmation_requested.connect(plans.append)
+            library.documents_changed.connect(document_updates.append)
+            try:
+                library.scan_documents()
+                self.assertTrue(
+                    _wait_until(application, lambda: bool(plans))
+                )
+                self.assertEqual(analyzer.calls, [])
+
+                library.confirm_vision_indexing(plans[0], True)
+                self.assertTrue(
+                    _wait_until(
+                        application,
+                        lambda: bool(document_updates)
+                        and getattr(document_updates[-1][0], "vision_page_count", 0)
+                        == 1,
+                    )
+                )
+                self.assertEqual(len(analyzer.calls), 1)
+            finally:
+                library.close()
+
+
+class GeminiPageAnalyzerTests(unittest.TestCase):
+    def test_uses_official_sdk_for_json_image_analysis_and_reports_usage(self) -> None:
+        from google.genai import types
+
+        response = Mock(
+            text=(
+                '{"headings":["Unit 1"],"extracted_text":"سلام",'
+                '"visual_description":"","unreadable_content":[]}'
+            ),
+            usage_metadata=Mock(
+                prompt_token_count=123,
+                candidates_token_count=45,
+            ),
+        )
+        client = Mock()
+        client.models.generate_content.return_value = response
+        with patch(
+            "knowledge.vision._create_gemini_runtime",
+            return_value=(client, types),
+        ):
+            analysis = GeminiPageAnalyzer().analyze(b"image bytes")
+
+        self.assertEqual(analysis.headings, ("Unit 1",))
+        self.assertEqual(analysis.extracted_text, "سلام")
+        self.assertEqual(analysis.input_tokens, 123)
+        self.assertEqual(analysis.output_tokens, 45)
+        request = client.models.generate_content.call_args.kwargs
+        self.assertEqual(request["model"], VISION_MODEL)
+        self.assertEqual(request["contents"][1], VISION_PROMPT)
+
+    def test_surfaces_gemini_quota_and_network_errors(self) -> None:
+        from google.genai import types
+
+        client = Mock()
+        client.models.generate_content.side_effect = RuntimeError("quota exceeded")
+        with patch(
+            "knowledge.vision._create_gemini_runtime",
+            return_value=(client, types),
+        ):
+            with self.assertRaisesRegex(VisionAnalysisError, "quota exceeded"):
+                GeminiPageAnalyzer().analyze(b"image bytes")
+
+
 def _wait_until(
     application: QApplication,
     predicate: Callable[[], bool],
@@ -302,6 +478,38 @@ def _wait_until(
         sleep(0.01)
     application.processEvents()
     return predicate()
+
+
+def _create_scanned_pdf(path: Path) -> None:
+    document = pymupdf.open()
+    try:
+        page = document.new_page()
+        image = pymupdf.Pixmap(
+            pymupdf.csRGB,
+            pymupdf.IRect(0, 0, 20, 20),
+            False,
+        )
+        image.clear_with(255)
+        page.insert_image(page.rect, stream=image.tobytes("png"))
+        document.save(path)
+    finally:
+        document.close()
+
+
+class _FakeVisionAnalyzer:
+    def __init__(self) -> None:
+        self.calls: list[int] = []
+
+    def analyze(self, image_bytes: bytes) -> VisionPageAnalysis:
+        self.calls.append(len(image_bytes))
+        return VisionPageAnalysis(
+            headings=("Photosynthesis",),
+            extracted_text="Chlorophyll captures light. کلروفیل نور را جذب می‌کند",
+            visual_description="Table with cells.",
+            unreadable_content=(),
+            input_tokens=100,
+            output_tokens=50,
+        )
 
 
 if __name__ == "__main__":

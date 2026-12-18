@@ -98,7 +98,7 @@ class MainWindowLayoutTests(unittest.TestCase):
             window.close()
 
     def test_persian_and_mixed_transcript_blocks_use_rtl_layout(self) -> None:
-        window = MainWindow()
+        window = self._create_window()
         try:
             for language, text in (
                 ("Persian (فارسی)", "سلام کلاس"),

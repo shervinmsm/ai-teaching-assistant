@@ -44,9 +44,10 @@ from config import (
     LANGUAGES,
     RESPONSE_STYLES,
 )
-from knowledge.indexer import DocumentInfo
+from knowledge.indexer import DocumentInfo, VisionIndexPlan
 from knowledge.manager import DocumentLibrary
 from knowledge.search import SearchMatch
+from knowledge.vision import VISION_MODEL
 
 DOCUMENTS_DIRECTORY = Path(__file__).resolve().parents[1] / "documents"
 
@@ -286,6 +287,12 @@ class MainWindow(QMainWindow):
         )
         self.document_library.error_occurred.connect(
             self._document_operation_failed
+        )
+        self.document_library.vision_confirmation_requested.connect(
+            self._confirm_vision_indexing
+        )
+        self.document_library.vision_confirmation_pending.connect(
+            self._vision_confirmation_pending_changed
         )
         self.document_library.scan_documents()
         self._startup_retry_timer = QTimer(self)
@@ -752,6 +759,58 @@ class MainWindow(QMainWindow):
     def _refresh_document_index(self) -> None:
         self.document_library.scan_documents()
 
+    def _confirm_vision_indexing(self, plan: object) -> None:
+        if not isinstance(plan, VisionIndexPlan):
+            self._document_operation_failed(
+                "The PDF vision estimate was invalid; no page images were sent."
+            )
+            self.document_library.confirm_vision_indexing(plan, False)
+            return
+
+        pages_by_document: dict[str, list[int]] = {}
+        for page in plan.uncached_pages:
+            pages_by_document.setdefault(page.document_name, []).append(
+                page.page_number
+            )
+        details = "\n".join(
+            f"{name}: {len(page_numbers)} page(s)"
+            for name, page_numbers in sorted(
+                pages_by_document.items(),
+                key=lambda item: item[0].casefold(),
+            )
+        )
+        confirmation = QMessageBox(self)
+        confirmation.setWindowTitle("Analyze scanned course pages?")
+        confirmation.setIcon(QMessageBox.Icon.Question)
+        confirmation.setText(
+            f"{len(plan.uncached_pages)} uncached page(s) will be sent to Google "
+            f"Gemini ({VISION_MODEL}) as images for extraction."
+        )
+        confirmation.setInformativeText(
+            f"Estimated paid-tier cost: about ${plan.estimated_cost_usd:.4f}. "
+            "This is approximate; image tokenization, generated text, current "
+            "pricing, and your account tier affect the actual charge. Free-tier "
+            "availability may apply. Cached pages will not be sent again."
+        )
+        confirmation.setDetailedText(
+            "The rendered page images are sent to Google only if you choose Yes. "
+            "The extracted text and page metadata are cached locally.\n\n"
+            f"{details}"
+        )
+        confirmation.setStandardButtons(
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        confirmation.setDefaultButton(QMessageBox.StandardButton.No)
+        approved = (
+            confirmation.exec() == QMessageBox.StandardButton.Yes
+        )
+        self.document_library.confirm_vision_indexing(plan, approved)
+
+    def _vision_confirmation_pending_changed(self, pending: bool) -> None:
+        self.add_documents_button.setEnabled(not pending)
+        self.remove_document_button.setEnabled(not pending)
+        self.refresh_documents_button.setEnabled(not pending)
+
     def _documents_changed(self, documents: object) -> None:
         if not isinstance(documents, (list, tuple)):
             self._document_operation_failed("Document index returned invalid data.")
@@ -764,6 +823,8 @@ class MainWindow(QMainWindow):
                 f"{document.name} · {document.page_count} page(s) · "
                 f"{document.chunk_count} passage(s)"
             )
+            if document.vision_page_count:
+                details += f" · Gemini vision: {document.vision_page_count} page(s)"
             if document.ocr_pages:
                 details += (
                     " · OCR required on page(s) "

@@ -24,6 +24,7 @@ class PdfPage:
     text: str
     headings: tuple[str, ...]
     requires_ocr: bool
+    vision_analyzed: bool = False
 
 
 class PdfProcessingError(RuntimeError):

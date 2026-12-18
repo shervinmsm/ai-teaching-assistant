@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 import os
@@ -12,10 +12,22 @@ import re
 import tempfile
 
 from knowledge.pdf_reader import PdfPage, PdfProcessingError, extract_pdf_pages
+from knowledge.vision import (
+    ESTIMATED_INPUT_TOKENS_PER_PAGE,
+    ESTIMATED_OUTPUT_TOKENS_PER_PAGE,
+    GeminiPageAnalyzer,
+    VISION_BATCH_SIZE,
+    VisionAnalysisError,
+    VisionPageAnalysis,
+    VisionPageCache,
+    calculate_paid_tier_cost,
+    estimate_page_cost,
+    iter_rendered_pdf_pages,
+)
 
 CHUNK_CHARACTER_LIMIT = 1_000
 CHUNK_OVERLAP_CHARACTERS = 120
-INDEX_VERSION = 1
+INDEX_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -28,6 +40,7 @@ class DocumentInfo:
     chunk_count: int
     ocr_pages: tuple[int, ...] = ()
     error: str | None = None
+    vision_page_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -51,6 +64,48 @@ class IndexSnapshot:
     indexed_count: int
     reused_count: int
     warnings: tuple[str, ...] = ()
+    vision_analyzed_count: int = 0
+    vision_reused_count: int = 0
+    vision_input_tokens: int = 0
+    vision_output_tokens: int = 0
+    vision_cost_usd: float = 0.0
+    vision_cost_is_estimated: bool = False
+
+
+@dataclass(frozen=True)
+class VisionPageReference:
+    """A page that requires a new Gemini request after user confirmation."""
+
+    document_path: str
+    document_name: str
+    page_number: int
+    image_sha256: str
+
+
+@dataclass(frozen=True)
+class VisionIndexPlan:
+    """Local-only preflight results for one document indexing run."""
+
+    pdf_paths: tuple[str, ...]
+    file_hashes: tuple[tuple[str, str], ...]
+    uncached_pages: tuple[VisionPageReference, ...]
+    cached_page_count: int
+    estimated_cost_usd: float
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class VisionProgress:
+    """Usage and progress after a page has been analyzed."""
+
+    completed_pages: int
+    total_pages: int
+    input_tokens: int
+    output_tokens: int
+    cost_usd: float
+    cost_is_estimated: bool
+    batch_number: int
+    batch_count: int
 
 
 class DocumentIndexer:
@@ -60,11 +115,85 @@ class DocumentIndexer:
         self,
         cache_path: str | Path | None = None,
         page_extractor: Callable[[str | Path], tuple[PdfPage, ...]] = extract_pdf_pages,
+        vision_cache: VisionPageCache | None = None,
+        vision_analyzer_factory: Callable[[], GeminiPageAnalyzer] = GeminiPageAnalyzer,
     ) -> None:
         self.cache_path = Path(cache_path) if cache_path else default_cache_path()
         self._page_extractor = page_extractor
+        self._vision_cache = vision_cache or VisionPageCache()
+        self._vision_analyzer_factory = vision_analyzer_factory
 
-    def index_documents(self, pdf_paths: Iterable[str | Path]) -> IndexSnapshot:
+    def prepare_vision_index(
+        self,
+        pdf_paths: Iterable[str | Path],
+    ) -> VisionIndexPlan:
+        """Find uncached scanned pages without contacting Gemini."""
+        cache, cache_warning = self._load_cache()
+        paths = _normalize_paths(pdf_paths)
+        path_hashes: list[tuple[str, str]] = []
+        uncached_pages: list[VisionPageReference] = []
+        cached_page_count = 0
+        warnings = [cache_warning] if cache_warning else []
+
+        for path in paths:
+            cache_key = str(path)
+            try:
+                file_hash = _sha256_file(path)
+            except OSError as error:
+                warnings.append(f"Could not read {path.name}: {error}")
+                continue
+            path_hashes.append((cache_key, file_hash))
+
+            cached_entry = cache.get(cache_key)
+            if (
+                cached_entry is not None
+                and cached_entry.get("sha256") == file_hash
+                and cached_entry.get("version") == INDEX_VERSION
+            ):
+                continue
+
+            try:
+                pages = self._page_extractor(path)
+                scanned_pages = {
+                    page.page_number for page in pages if page.requires_ocr
+                }
+                for rendered_page in iter_rendered_pdf_pages(path, scanned_pages):
+                    cached_analysis = self._vision_cache.get(
+                        path,
+                        rendered_page.page_number,
+                        rendered_page.image_sha256,
+                    )
+                    if cached_analysis is not None:
+                        cached_page_count += 1
+                        continue
+                    uncached_pages.append(
+                        VisionPageReference(
+                            document_path=cache_key,
+                            document_name=path.name,
+                            page_number=rendered_page.page_number,
+                            image_sha256=rendered_page.image_sha256,
+                        )
+                    )
+            except (PdfProcessingError, VisionAnalysisError, OSError, ValueError) as error:
+                warnings.append(str(error))
+
+        return VisionIndexPlan(
+            pdf_paths=tuple(str(path) for path in paths),
+            file_hashes=tuple(path_hashes),
+            uncached_pages=tuple(uncached_pages),
+            cached_page_count=cached_page_count,
+            estimated_cost_usd=estimate_page_cost(len(uncached_pages)),
+            warnings=tuple(warnings),
+        )
+
+    def index_documents(
+        self,
+        pdf_paths: Iterable[str | Path],
+        *,
+        vision_approved: bool = False,
+        vision_plan: VisionIndexPlan | None = None,
+        progress_callback: Callable[[VisionProgress], None] | None = None,
+    ) -> IndexSnapshot:
         cache, cache_warning = self._load_cache()
         updated_cache: dict[str, dict[str, object]] = {}
         documents: list[DocumentInfo] = []
@@ -72,13 +201,49 @@ class DocumentIndexer:
         indexed_count = 0
         reused_count = 0
         warnings: list[str] = []
+        vision_analyzed_count = 0
+        vision_reused_count = 0
+        vision_input_tokens = 0
+        vision_output_tokens = 0
+        vision_cost_usd = 0.0
+        vision_cost_is_estimated = False
+        vision_completed_pages = 0
+        vision_total_pages = (
+            len(vision_plan.uncached_pages) if vision_plan is not None else 0
+        )
         if cache_warning:
             warnings.append(cache_warning)
+        if vision_plan is not None:
+            warnings.extend(vision_plan.warnings)
 
-        paths = sorted(
-            {Path(path).resolve() for path in pdf_paths},
-            key=lambda path: path.name.casefold(),
+        paths = _normalize_paths(pdf_paths)
+        expected_hashes = (
+            dict(vision_plan.file_hashes) if vision_plan is not None else {}
         )
+        if vision_plan is not None and tuple(str(path) for path in paths) != (
+            vision_plan.pdf_paths
+        ):
+            raise PdfProcessingError(
+                "The PDF list changed after the vision estimate. Refresh the index "
+                "and confirm the updated estimate."
+            )
+        for path in paths:
+            expected_hash = expected_hashes.get(str(path))
+            if expected_hash is not None and _sha256_file(path) != expected_hash:
+                raise PdfProcessingError(
+                    f"{path.name} changed after the vision estimate. Refresh the "
+                    "index and confirm the updated estimate."
+                )
+
+        approved_pages = (
+            {
+                (page.document_path, page.page_number, page.image_sha256)
+                for page in vision_plan.uncached_pages
+            }
+            if vision_plan is not None
+            else None
+        )
+        analyzer: GeminiPageAnalyzer | None = None
         for path in paths:
             if path.suffix.casefold() != ".pdf":
                 continue
@@ -121,8 +286,119 @@ class DocumentIndexer:
             indexed_count += 1
             try:
                 pages = self._page_extractor(path)
-                info, document_chunks = _index_pages(path, pages)
-            except (PdfProcessingError, OSError, ValueError, RuntimeError) as error:
+                analyzed_pages: list[PdfPage] = []
+                for page in pages:
+                    if not page.requires_ocr:
+                        analyzed_pages.append(page)
+                        continue
+
+                    rendered_pages = iter_rendered_pdf_pages(
+                        path,
+                        {page.page_number},
+                    )
+                    rendered_page = next(rendered_pages)
+                    page_analysis = self._vision_cache.get(
+                        path,
+                        page.page_number,
+                        rendered_page.image_sha256,
+                    )
+                    if page_analysis is not None:
+                        vision_reused_count += 1
+                    elif vision_approved and (
+                        approved_pages is None
+                        or (
+                            str(path),
+                            page.page_number,
+                            rendered_page.image_sha256,
+                        )
+                        in approved_pages
+                    ):
+                        if analyzer is None:
+                            analyzer = self._vision_analyzer_factory()
+                        page_analysis = analyzer.analyze(rendered_page.image_bytes)
+                        self._vision_cache.save(
+                            path,
+                            page.page_number,
+                            rendered_page.image_sha256,
+                            page_analysis,
+                        )
+                        vision_analyzed_count += 1
+                        input_count = page_analysis.input_tokens
+                        output_count = page_analysis.output_tokens
+                        if input_count is None or output_count is None:
+                            vision_cost_is_estimated = True
+                            input_count = ESTIMATED_INPUT_TOKENS_PER_PAGE
+                            output_count = ESTIMATED_OUTPUT_TOKENS_PER_PAGE
+                        vision_input_tokens += input_count
+                        vision_output_tokens += output_count
+                        vision_cost_usd += calculate_paid_tier_cost(
+                            input_count,
+                            output_count,
+                        )
+                        vision_completed_pages += 1
+                        if progress_callback is not None:
+                            progress_callback(
+                                VisionProgress(
+                                    completed_pages=vision_completed_pages,
+                                    total_pages=vision_total_pages,
+                                    input_tokens=vision_input_tokens,
+                                    output_tokens=vision_output_tokens,
+                                    cost_usd=vision_cost_usd,
+                                    cost_is_estimated=vision_cost_is_estimated,
+                                    batch_number=(
+                                        (vision_completed_pages - 1)
+                                        // VISION_BATCH_SIZE
+                                        + 1
+                                    ),
+                                    batch_count=(
+                                        vision_total_pages + VISION_BATCH_SIZE - 1
+                                    )
+                                    // VISION_BATCH_SIZE,
+                                )
+                            )
+
+                    if page_analysis is None:
+                        analyzed_pages.append(page)
+                        continue
+
+                    searchable_text = page_analysis.searchable_text()
+                    if not searchable_text and not page_analysis.headings:
+                        analyzed_pages.append(
+                            replace(page, vision_analyzed=True)
+                        )
+                        continue
+
+                    page_text = "\n".join(
+                        part
+                        for part in (
+                            page.text.strip(),
+                            "\n".join(page_analysis.headings),
+                            searchable_text,
+                        )
+                        if part
+                    )
+                    page_headings = tuple(
+                        dict.fromkeys((*page.headings, *page_analysis.headings))
+                    )
+                    analyzed_pages.append(
+                        replace(
+                            page,
+                            text=page_text,
+                            headings=page_headings,
+                            requires_ocr=bool(page_analysis.unreadable_content),
+                            vision_analyzed=True,
+                        )
+                    )
+
+                info, document_chunks = _index_pages(path, tuple(analyzed_pages))
+            except (
+                PdfProcessingError,
+                VisionAnalysisError,
+                OSError,
+                ValueError,
+                RuntimeError,
+                StopIteration,
+            ) as error:
                 info = DocumentInfo(
                     path=cache_key,
                     name=path.name,
@@ -136,11 +412,12 @@ class DocumentIndexer:
             chunks.extend(document_chunks)
             if info.error:
                 warnings.append(info.error)
-            updated_cache[cache_key] = _serialize_entry(
-                file_hash,
-                info,
-                document_chunks,
-            )
+            if not info.error and not info.ocr_pages:
+                updated_cache[cache_key] = _serialize_entry(
+                    file_hash,
+                    info,
+                    document_chunks,
+                )
 
         try:
             self._write_cache(updated_cache)
@@ -153,6 +430,12 @@ class DocumentIndexer:
             indexed_count=indexed_count,
             reused_count=reused_count,
             warnings=tuple(warnings),
+            vision_analyzed_count=vision_analyzed_count,
+            vision_reused_count=vision_reused_count,
+            vision_input_tokens=vision_input_tokens,
+            vision_output_tokens=vision_output_tokens,
+            vision_cost_usd=vision_cost_usd,
+            vision_cost_is_estimated=vision_cost_is_estimated,
         )
 
     def _load_cache(self) -> tuple[dict[str, dict[str, object]], str | None]:
@@ -213,6 +496,13 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _normalize_paths(pdf_paths: Iterable[str | Path]) -> list[Path]:
+    return sorted(
+        {Path(path).resolve() for path in pdf_paths},
+        key=lambda path: path.name.casefold(),
+    )
+
+
 def _index_pages(
     path: Path,
     pages: tuple[PdfPage, ...],
@@ -245,6 +535,7 @@ def _index_pages(
         page_count=len(pages),
         chunk_count=len(chunks),
         ocr_pages=ocr_pages,
+        vision_page_count=sum(page.vision_analyzed for page in pages),
     )
     return info, tuple(chunks)
 
@@ -356,6 +647,7 @@ def _deserialize_entry(
             if info_data.get("error") is not None
             else None
         ),
+        vision_page_count=int(info_data.get("vision_page_count", 0)),
     )
     chunks: list[DocumentChunk] = []
     for chunk_data in chunks_data:
