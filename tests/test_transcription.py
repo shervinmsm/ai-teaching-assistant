@@ -180,6 +180,29 @@ class TranscriptBufferTests(unittest.TestCase):
         self.assertEqual(overlap.text, "with a review.")
         self.assertEqual(len(buffer.recent()), 2)
 
+    def test_overlap_removal_keeps_words_after_punctuation_only_tokens(self) -> None:
+        buffer = TranscriptBuffer()
+        timestamp = datetime.now(timezone.utc)
+        buffer.add(
+            TranscriptSegment(
+                timestamp,
+                "Mixed (فارسی + English)",
+                "We discuss the NLP.",
+            )
+        )
+
+        overlap = buffer.add(
+            TranscriptSegment(
+                timestamp + timedelta(seconds=2),
+                "Mixed (فارسی + English)",
+                "... the NLP، حالا ادامه می‌دهیم",
+            )
+        )
+
+        self.assertIsNotNone(overlap)
+        assert overlap is not None
+        self.assertEqual(overlap.text, "حالا ادامه می‌دهیم")
+
     def test_discards_history_older_than_retention(self) -> None:
         buffer = TranscriptBuffer(max_age=timedelta(seconds=10))
         now = datetime.now(timezone.utc)

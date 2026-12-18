@@ -108,13 +108,13 @@ def _create_gemini_runtime() -> _GeminiRuntime:
     return _GeminiRuntime(client=client, types=types)
 
 
-def _normalized_words(text: str) -> list[str]:
+def _normalized_word_tokens(text: str) -> list[tuple[str, int, int]]:
     words = []
-    for token in text.split():
-        normalized = unicodedata.normalize("NFKC", token).casefold()
+    for match in re.finditer(r"\S+", text):
+        normalized = unicodedata.normalize("NFKC", match.group()).casefold()
         normalized = re.sub(r"\W+", "", normalized, flags=re.UNICODE)
         if normalized:
-            words.append(normalized)
+            words.append((normalized, match.start(), match.end()))
     return words
 
 
@@ -167,15 +167,22 @@ class TranscriptBuffer:
             self._discard_expired(segment.timestamp)
             if self._segments:
                 previous = self._segments[-1]
-                previous_words = _normalized_words(previous.text)
-                current_words = _normalized_words(text)
-                if previous_words == current_words:
+                previous_words = _normalized_word_tokens(previous.text)
+                current_words = _normalized_word_tokens(text)
+                if [word[0] for word in previous_words] == [
+                    word[0] for word in current_words
+                ]:
                     return None
 
                 overlap = min(8, len(previous_words), len(current_words))
                 while overlap >= 2:
-                    if previous_words[-overlap:] == current_words[:overlap]:
-                        text = " ".join(text.split()[overlap:]).lstrip(" ,.;:!?،؛؟")
+                    if (
+                        [word[0] for word in previous_words[-overlap:]]
+                        == [word[0] for word in current_words[:overlap]]
+                    ):
+                        text = text[current_words[overlap - 1][2] :].lstrip(
+                            " ,.;:!?،؛؟"
+                        )
                         if not text:
                             return None
                         break

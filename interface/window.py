@@ -3,7 +3,15 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QColor, QCloseEvent, QFont, QGuiApplication, QPalette
+from PySide6.QtGui import (
+    QColor,
+    QCloseEvent,
+    QFont,
+    QGuiApplication,
+    QPalette,
+    QTextBlockFormat,
+    QTextCursor,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -616,9 +624,23 @@ class MainWindow(QMainWindow):
         if not isinstance(segment, TranscriptSegment):
             return
         timestamp = segment.timestamp.astimezone().strftime("%H:%M:%S")
-        self.transcription_view.appendPlainText(
-            f"[{timestamp}] {segment.language}: {segment.text}"
+        cursor = self.transcription_view.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        if not self.transcription_view.document().isEmpty():
+            cursor.insertBlock()
+
+        block_format = QTextBlockFormat()
+        is_persian = segment.language.startswith(("Persian", "Mixed"))
+        block_format.setLayoutDirection(
+            Qt.LayoutDirection.RightToLeft
+            if is_persian
+            else Qt.LayoutDirection.LeftToRight
         )
+        cursor.setBlockFormat(block_format)
+        cursor.insertText(
+            f"\u2066[{timestamp}] {segment.language}:\u2069 {segment.text}"
+        )
+        self.transcription_view.setTextCursor(cursor)
 
     def _clear_transcript(self) -> None:
         self.transcription_service.clear_transcript()
