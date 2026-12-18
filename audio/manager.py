@@ -418,6 +418,7 @@ class AudioManager(QObject):
     def __init__(self) -> None:
         super().__init__()
         self._capture_buffer: AudioCapture | None = None
+        self._capture_buffer_lock = Lock()
         self._audio_queue: Queue[tuple[np.ndarray, int]] = Queue(
             maxsize=MAX_QUEUED_CHUNKS
         )
@@ -547,13 +548,30 @@ class AudioManager(QObject):
         self._wake_event.set()
 
     def get_capture_chunk(self, timeout: float = 0.0) -> np.ndarray | None:
-        """Read a buffered mono chunk for future speech-recognition workers."""
-        capture = self._capture_buffer
+        """Read one buffered mono chunk without blocking the audio worker."""
+        with self._capture_buffer_lock:
+            capture = self._capture_buffer
         return capture.get_chunk(timeout) if capture is not None else None
+
+    def get_timestamped_capture_chunk(
+        self,
+        timeout: float = 0.0,
+    ) -> tuple[np.ndarray, float] | None:
+        """Read one captured chunk with its original capture time."""
+        with self._capture_buffer_lock:
+            capture = self._capture_buffer
+        return (
+            capture.get_timestamped_chunk(timeout)
+            if capture is not None
+            else None
+        )
 
     @Slot(object)
     def _set_capture_buffer(self, capture: object) -> None:
-        self._capture_buffer = capture if isinstance(capture, AudioCapture) else None
+        with self._capture_buffer_lock:
+            self._capture_buffer = (
+                capture if isinstance(capture, AudioCapture) else None
+            )
 
     def shutdown(self) -> None:
         if not self._thread.is_alive():

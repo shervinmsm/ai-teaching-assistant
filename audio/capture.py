@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from queue import Empty, Full, Queue
 from collections.abc import Callable
+from time import time
 
 import numpy as np
 import sounddevice as sd
 
 DEFAULT_SAMPLE_RATE = 16_000
 DEFAULT_CHUNK_FRAMES = 1_024
-MAX_QUEUED_CHUNKS = 8
+MAX_QUEUED_CHUNKS = 256
 
 
 class AudioCapture:
@@ -28,7 +29,9 @@ class AudioCapture:
         self.chunk_frames = chunk_frames
         self._on_level = on_level
         self._stream: sd.InputStream | None = None
-        self._chunks: Queue[np.ndarray] = Queue(maxsize=MAX_QUEUED_CHUNKS)
+        self._chunks: Queue[tuple[np.ndarray, float]] = Queue(
+            maxsize=MAX_QUEUED_CHUNKS
+        )
 
     @property
     def is_running(self) -> bool:
@@ -78,6 +81,14 @@ class AudioCapture:
 
     def get_chunk(self, timeout: float = 0.0) -> np.ndarray | None:
         """Return the next mono chunk, or None when no chunk is available."""
+        captured_chunk = self.get_timestamped_chunk(timeout)
+        return captured_chunk[0] if captured_chunk is not None else None
+
+    def get_timestamped_chunk(
+        self,
+        timeout: float = 0.0,
+    ) -> tuple[np.ndarray, float] | None:
+        """Return a mono chunk and its capture time as a Unix timestamp."""
         try:
             if timeout <= 0:
                 return self._chunks.get_nowait()
@@ -106,14 +117,15 @@ class AudioCapture:
     ) -> None:
         del frames, timing, status
         chunk = indata[:, 0].copy()
+        captured_at = time()
         try:
-            self._chunks.put_nowait(chunk)
+            self._chunks.put_nowait((chunk, captured_at))
         except Full:
             try:
                 self._chunks.get_nowait()
             except Empty:
                 pass
-            self._chunks.put_nowait(chunk)
+            self._chunks.put_nowait((chunk, captured_at))
 
         rms = float(np.sqrt(np.mean(np.square(chunk))))
         if self._on_level is not None:

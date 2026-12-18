@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QVBoxLayout,
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
 
 from audio.devices import AudioDevice, AudioDevices
 from audio.manager import AudioManager
+from audio.transcription import TranscriptSegment, TranscriptionService
 from config import (
     DEFAULT_LANGUAGE,
     DEFAULT_RESPONSE_STYLE,
@@ -33,8 +35,8 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("ClassroomAI")
-        self.resize(800, 760)
-        self.setMinimumSize(640, 680)
+        self.resize(1_050, 1_040)
+        self.setMinimumSize(900, 820)
         self.setFont(QFont("Segoe UI", 10))
         self._listening_requested = False
         self._capture_active = False
@@ -42,6 +44,8 @@ class MainWindow(QMainWindow):
         self._sample_rate = 0
         self._device_scan_completed = False
         self._startup_scan_attempts = 0
+        self._pending_transcription_start = False
+        self._transcription_error = False
 
         self.input_device_combo = QComboBox()
         self.input_device_combo.setObjectName("inputDeviceCombo")
@@ -78,6 +82,27 @@ class MainWindow(QMainWindow):
 
         self.input_level_bar = self._make_level_bar("Input level")
         self.output_level_bar = self._make_level_bar("Output level")
+        self.transcription_status_label = QLabel("Stopped")
+        self.transcription_status_label.setObjectName("transcriptionStatusLabel")
+        self.transcription_detail_label = QLabel(
+            "Start listening to begin local speech recognition."
+        )
+        self.transcription_detail_label.setObjectName("transcriptionDetailLabel")
+        self.transcription_detail_label.setWordWrap(True)
+        self.transcription_language_label = QLabel("Detected language: —")
+        self.transcription_language_label.setObjectName(
+            "transcriptionLanguageLabel"
+        )
+        self.transcription_view = QPlainTextEdit()
+        self.transcription_view.setObjectName("transcriptionView")
+        self.transcription_view.setReadOnly(True)
+        self.transcription_view.setPlaceholderText(
+            "Recognized lecture speech will appear here."
+        )
+        self.transcription_view.setMinimumHeight(160)
+        self.transcription_view.document().setMaximumBlockCount(2_000)
+        self.clear_transcript_button = QPushButton("Clear transcript")
+        self.clear_transcript_button.clicked.connect(self._clear_transcript)
 
         self.language_combo = QComboBox()
         self.language_combo.addItems(LANGUAGES)
@@ -114,6 +139,22 @@ class MainWindow(QMainWindow):
         self.audio_manager.output_selection_rejected.connect(
             self._restore_output_selection
         )
+        self.transcription_service = TranscriptionService(self.audio_manager)
+        self.transcription_service.status_changed.connect(
+            self._transcription_status_changed
+        )
+        self.transcription_service.language_changed.connect(
+            self._transcription_language_changed
+        )
+        self.transcription_service.segment_ready.connect(
+            self._transcription_segment_ready
+        )
+        self.transcription_service.model_ready.connect(
+            self._transcription_model_ready
+        )
+        self.transcription_service.error_occurred.connect(
+            self._transcription_failed
+        )
         self._startup_retry_timer = QTimer(self)
         self._startup_retry_timer.setInterval(350)
         self._startup_retry_timer.timeout.connect(self._retry_startup_device_scan)
@@ -141,8 +182,8 @@ class MainWindow(QMainWindow):
     def _build_layout(self) -> None:
         central_widget = QWidget()
         root_layout = QVBoxLayout(central_widget)
-        root_layout.setContentsMargins(32, 28, 32, 28)
-        root_layout.setSpacing(18)
+        root_layout.setContentsMargins(24, 20, 24, 20)
+        root_layout.setSpacing(12)
 
         title = QLabel("ClassroomAI")
         title.setStyleSheet(
@@ -159,7 +200,7 @@ class MainWindow(QMainWindow):
 
         audio_group = QGroupBox("Microphone and speaker")
         audio_form = QFormLayout(audio_group)
-        audio_form.setSpacing(14)
+        audio_form.setSpacing(10)
         audio_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
         audio_form.addRow("Microphone (input)", self.input_device_combo)
         audio_form.addRow("Microphone level", self.input_level_bar)
@@ -180,14 +221,25 @@ class MainWindow(QMainWindow):
 
         settings_group = QGroupBox("Assistant preferences")
         settings_form = QFormLayout(settings_group)
-        settings_form.setSpacing(14)
+        settings_form.setSpacing(10)
         settings_form.addRow("Language", self.language_combo)
         settings_form.addRow("Response style", self.response_style_combo)
 
+        transcription_group = QGroupBox("Live lecture transcript")
+        transcription_layout = QVBoxLayout(transcription_group)
+        transcription_layout.setSpacing(10)
+        transcription_header = QHBoxLayout()
+        transcription_header.setSpacing(12)
+        transcription_header.addWidget(self.transcription_status_label)
+        transcription_header.addWidget(self.transcription_language_label)
+        transcription_header.addStretch()
+        transcription_header.addWidget(self.clear_transcript_button)
+        transcription_layout.addLayout(transcription_header)
+        transcription_layout.addWidget(self.transcription_detail_label)
+        transcription_layout.addWidget(self.transcription_view)
+
         phase_note = QLabel(
-            "Choose a microphone and speaker from the lists above. Device changes "
-            "apply immediately. Audio is held only in short memory buffers and is "
-            "never saved. Capture pauses during playback to reduce feedback."
+            "Speech is transcribed locally. Short audio buffers are never saved."
         )
         phase_note.setWordWrap(True)
         phase_note.setStyleSheet(
@@ -198,6 +250,7 @@ class MainWindow(QMainWindow):
         root_layout.addLayout(header_layout)
         root_layout.addWidget(subtitle)
         root_layout.addWidget(audio_group)
+        root_layout.addWidget(transcription_group, 1)
         root_layout.addWidget(settings_group)
         root_layout.addWidget(phase_note)
         root_layout.addStretch()
@@ -208,9 +261,11 @@ class MainWindow(QMainWindow):
             "QMainWindow { background: #f8fafc; }"
             "QGroupBox { color: #101828; font-size: 11pt; font-weight: 600; "
             "background: #ffffff; border: 1px solid #d0d5dd; border-radius: 10px; "
-            "margin-top: 12px; padding: 18px 16px 16px; }"
+            "margin-top: 12px; padding: 12px; }"
             "QGroupBox::title { subcontrol-origin: margin; left: 14px; padding: 0 6px; }"
             "QLabel { color: #344054; }"
+            "#transcriptionStatusLabel { font-weight: 600; }"
+            "#transcriptionDetailLabel { color: #475467; font-size: 9pt; }"
             "QComboBox, QPushButton { min-height: 38px; padding: 0 12px; "
             "font-size: 10pt; }"
             "QComboBox { color: #101828; background: #ffffff; "
@@ -221,6 +276,9 @@ class MainWindow(QMainWindow):
             "QProgressBar { min-height: 24px; color: #101828; text-align: center; "
             "background: #ffffff; border: 1px solid #98a2b3; border-radius: 5px; }"
             "QProgressBar::chunk { background: #12b76a; border-radius: 4px; }"
+            "QPlainTextEdit { color: #101828; background: #ffffff; "
+            "border: 1px solid #98a2b3; border-radius: 6px; padding: 8px; "
+            "font-size: 10pt; }"
             "QPushButton { color: #101828; border: 1px solid #98a2b3; "
             "border-radius: 6px; background: #ffffff; }"
             "QPushButton:hover { background: #eff6ff; border-color: #175cd3; }"
@@ -347,14 +405,29 @@ class MainWindow(QMainWindow):
         combo.blockSignals(False)
 
     def _toggle_listening(self) -> None:
-        self.listen_button.setEnabled(False)
-        if self._listening_requested:
+        if self._pending_transcription_start:
+            self._pending_transcription_start = False
+            self.transcription_service.stop_capture()
+            self.listen_button.setText("Start listening")
+            self._set_transcription_status("Stopped", "Startup cancelled.")
+        elif self._listening_requested:
+            self._pending_transcription_start = False
+            self._listening_requested = False
             self.audio_manager.stop_capture()
-        else:
-            self.audio_manager.select_input_device(
-                self.input_device_combo.currentData()
+            self.transcription_service.stop_capture()
+            self.listen_button.setText("Start listening")
+            self.listen_button.setEnabled(
+                self.input_device_combo.currentData() is not None
             )
-            self.audio_manager.start_capture()
+        else:
+            if self.input_device_combo.currentData() is None:
+                self._show_audio_error("Select an available microphone first.")
+                return
+            self._transcription_error = False
+            self._pending_transcription_start = True
+            self.listen_button.setText("Cancel startup")
+            self.listen_button.setEnabled(True)
+            self.transcription_service.prepare()
 
     def _play_test_tone(self) -> None:
         self.test_output_button.setEnabled(False)
@@ -376,14 +449,91 @@ class MainWindow(QMainWindow):
         self._sample_rate = sample_rate
         self._listening_requested = requested
         self.listen_button.setText(
-            "Stop listening" if requested else "Start listening"
+            "Stop listening"
+            if requested
+            else (
+                "Cancel startup"
+                if self._pending_transcription_start
+                else "Start listening"
+            )
         )
         self.listen_button.setEnabled(
-            requested or self.input_device_combo.currentData() is not None
+            requested
+            or self._pending_transcription_start
+            or self.input_device_combo.currentData() is not None
         )
         if not active:
             self.input_level_bar.setValue(0)
+            if requested:
+                self.transcription_service.pause_capture()
+            elif not self._transcription_error:
+                self.transcription_service.stop_capture()
+        elif requested:
+            self._transcription_error = False
+            self.transcription_service.start_capture(sample_rate)
         self._update_status()
+
+    def _transcription_model_ready(self) -> None:
+        if not self._pending_transcription_start:
+            return
+        self._pending_transcription_start = False
+        self._listening_requested = True
+        self.listen_button.setText("Stop listening")
+        self.listen_button.setEnabled(True)
+        self.audio_manager.select_input_device(
+            self.input_device_combo.currentData()
+        )
+        self.audio_manager.start_capture()
+
+    def _transcription_status_changed(self, status: str, detail: str) -> None:
+        self._set_transcription_status(status, detail)
+
+    def _set_transcription_status(self, status: str, detail: str) -> None:
+        self.transcription_status_label.setText(status)
+        self.transcription_status_label.setToolTip(detail)
+        self.transcription_detail_label.setText(detail)
+        status_colors = {
+            "Listening": "#027a48",
+            "Processing": "#175cd3",
+            "Stopped": "#667085",
+            "Error": "#b42318",
+        }
+        color = status_colors.get(status, "#667085")
+        self.transcription_status_label.setStyleSheet(
+            f"color: {color}; font-weight: 600;"
+        )
+
+    def _transcription_language_changed(self, language: str) -> None:
+        self.transcription_language_label.setText(
+            f"Detected language: {language}"
+        )
+
+    def _transcription_segment_ready(self, segment: object) -> None:
+        if segment is None:
+            self.transcription_view.clear()
+            self.transcription_language_label.setText("Detected language: —")
+            return
+        if not isinstance(segment, TranscriptSegment):
+            return
+        timestamp = segment.timestamp.astimezone().strftime("%H:%M:%S")
+        self.transcription_view.appendPlainText(
+            f"[{timestamp}] {segment.language}: {segment.text}"
+        )
+
+    def _clear_transcript(self) -> None:
+        self.transcription_service.clear_transcript()
+
+    def _transcription_failed(self, message: str) -> None:
+        self._pending_transcription_start = False
+        self._listening_requested = False
+        self._transcription_error = True
+        self.listen_button.setText("Start listening")
+        self.listen_button.setEnabled(
+            self.input_device_combo.currentData() is not None
+        )
+        self.device_error_label.setText(message)
+        self._set_transcription_status("Error", message)
+        self.audio_manager.stop_capture()
 
     def _playback_state_changed(self, active: bool) -> None:
         self._playback_active = active
@@ -426,5 +576,6 @@ class MainWindow(QMainWindow):
         self.device_error_label.setText(message)
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self.transcription_service.shutdown()
         self.audio_manager.shutdown()
         super().closeEvent(event)
