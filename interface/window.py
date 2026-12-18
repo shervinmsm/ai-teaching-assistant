@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from audio.devices import AudioDevice, AudioDevices, query_audio_devices
+from audio.devices import AudioDevice, query_audio_devices
 from config import (
     DEFAULT_LANGUAGE,
     DEFAULT_RESPONSE_STYLE,
