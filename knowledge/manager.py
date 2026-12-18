@@ -18,7 +18,7 @@ from knowledge.indexer import (
     VisionIndexPlan,
     VisionProgress,
 )
-from knowledge.search import LocalDocumentSearch, SearchMatch
+from knowledge.search import LocalDocumentSearch, SQLiteDocumentSearch, SearchMatch
 
 T = TypeVar("T")
 MAX_SEARCH_QUERY_CHARACTERS = 4_000
@@ -38,16 +38,22 @@ class DocumentLibrary(QObject):
         self,
         documents_directory: str | Path,
         indexer: DocumentIndexer | None = None,
-        search_engine: LocalDocumentSearch | None = None,
+        search_engine: LocalDocumentSearch | SQLiteDocumentSearch | None = None,
     ) -> None:
         super().__init__()
         self.documents_directory = Path(documents_directory).resolve()
         self.documents_directory.mkdir(parents=True, exist_ok=True)
         self._indexer = indexer or DocumentIndexer()
-        self._search_engine = search_engine or LocalDocumentSearch()
+        self._search_engine = search_engine or SQLiteDocumentSearch(
+            self._indexer.database_path
+        )
         self._executor = ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix="ClassroomAI-Documents",
+        )
+        self._search_executor = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="ClassroomAI-DocumentSearch",
         )
         self._state_lock = Lock()
         self._chunks: tuple[DocumentChunk, ...] = ()
@@ -112,12 +118,15 @@ class DocumentLibrary(QObject):
         if not normalized_query:
             self._emit(self.matches_changed.emit, ())
             return
-        self._submit(lambda: self._search(normalized_query, limit, generation))
+        self._submit_search(
+            lambda: self._search(normalized_query, limit, generation)
+        )
 
     def close(self) -> None:
         """Stop accepting tasks without blocking the GUI on active PDF I/O."""
         self._closed.set()
         self._executor.shutdown(wait=False, cancel_futures=True)
+        self._search_executor.shutdown(wait=False, cancel_futures=True)
 
     def _index_directory(self) -> None:
         pdf_paths = tuple(
@@ -255,7 +264,11 @@ class DocumentLibrary(QObject):
 
     def _apply_snapshot(self, snapshot: IndexSnapshot) -> None:
         with self._state_lock:
-            self._chunks = snapshot.chunks
+            self._chunks = (
+                snapshot.chunks
+                if isinstance(self._search_engine, LocalDocumentSearch)
+                else ()
+            )
             self._matches = ()
         self._emit(self.documents_changed.emit, snapshot.documents)
         self._emit(self.matches_changed.emit, ())
@@ -282,6 +295,13 @@ class DocumentLibrary(QObject):
             self._emit(self.error_occurred.emit, "Document service is closed.")
             return
         future = self._executor.submit(operation)
+        future.add_done_callback(self._handle_future)
+
+    def _submit_search(self, operation: Callable[[], T]) -> None:
+        if self._closed.is_set():
+            self._emit(self.error_occurred.emit, "Document service is closed.")
+            return
+        future = self._search_executor.submit(operation)
         future.add_done_callback(self._handle_future)
 
     def _handle_future(self, future: Future[T]) -> None:

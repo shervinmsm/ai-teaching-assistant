@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import os
 from pathlib import Path
-import tempfile
 from typing import Any, Iterator, Sequence
 
 import pymupdf
@@ -26,10 +25,12 @@ ESTIMATED_OUTPUT_TOKENS_PER_PAGE = 1_500
 VISION_PROMPT = """Analyze each scanned course-book page image following this
 prompt. Read visible English and Persian (Farsi) text, headings, handwritten
 notes, tables, equations, diagrams, and illustrations. Transcribe visible text
-as accurately as it is legible. Describe meaningful visual information briefly
-when it is not already clear from the transcription. Do not infer missing
-content or guess at illegible words. Put unclear content in unreadable_content
-and explain what is unclear.
+as faithfully as possible in recognized_text. Keep that field as transcription,
+not a summary. Put AI-generated short summary and visual interpretation in
+separate fields. Extract visible section headings and meaningful structured
+table/equation/diagram information where legible. Do not infer missing content
+or guess at illegible words. Put unclear content in unreadable_content and
+explain what is unclear.
 
 The request contains one or more images, each preceded by a PAGE_SLOT label.
 Return exactly one result per input image, in the same order, with the matching
@@ -38,9 +39,12 @@ slot number. Return only this JSON structure:
   "pages": [
     {
       "slot": 1,
+      "recognized_text": "visible printed and handwritten text, preserving useful order",
       "headings": ["visible section or unit headings"],
-      "extracted_text": "visible printed and handwritten text, preserving useful order",
+      "sections": ["section title or short visible section label"],
       "visual_description": "concise description of diagrams, tables, equations, or illustrations",
+      "summary": "short AI-generated summary separate from the transcription",
+      "structured_info": {"tables": [], "equations": [], "diagrams": []},
       "unreadable_content": ["specific text or visual details that cannot be read reliably"]
     }
   ]
@@ -67,21 +71,29 @@ class VisionPageAnalysis:
     extracted_text: str
     visual_description: str
     unreadable_content: tuple[str, ...]
+    sections: tuple[str, ...] = ()
+    summary: str = ""
+    structured_info: dict[str, object] = field(default_factory=dict)
     input_tokens: int | None = None
     output_tokens: int | None = None
 
     def searchable_text(self) -> str:
-        sections = [self.extracted_text.strip(), self.visual_description.strip()]
-        sections.extend(
+        searchable_sections = [
+            self.extracted_text.strip(),
+            self.visual_description.strip(),
+            self.summary.strip(),
+            json.dumps(self.structured_info, ensure_ascii=False),
+        ]
+        searchable_sections.extend(
             f"Unclear or unreadable: {item.strip()}"
             for item in self.unreadable_content
             if item.strip()
         )
-        return "\n".join(section for section in sections if section)
+        return "\n".join(section for section in searchable_sections if section)
 
 
 class VisionPageCache:
-    """Persist successful page analyses outside the project directory."""
+    """Read page analyses written by the previous JSON-cache implementation."""
 
     def __init__(self, cache_directory: str | Path | None = None) -> None:
         self.cache_directory = (
@@ -112,43 +124,6 @@ class VisionPageCache:
             return _deserialize_analysis(data)
         except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
             return None
-
-    def save(
-        self,
-        document_path: str | Path,
-        page_number: int,
-        image_sha256: str,
-        analysis: VisionPageAnalysis,
-    ) -> None:
-        self.cache_directory.mkdir(parents=True, exist_ok=True)
-        cache_path = self._cache_path(document_path, page_number, image_sha256)
-        temporary_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=self.cache_directory,
-                prefix=f"{cache_path.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as temporary_file:
-                temporary_path = Path(temporary_file.name)
-                json.dump(
-                    {
-                        "document_name": Path(document_path).name,
-                        "page_number": page_number,
-                        "image_sha256": image_sha256,
-                        "model": VISION_MODEL,
-                        "prompt_version": VISION_PROMPT_VERSION,
-                        "analysis": asdict(analysis),
-                    },
-                    temporary_file,
-                    ensure_ascii=False,
-                )
-            temporary_path.replace(cache_path)
-        finally:
-            if temporary_path is not None and temporary_path.exists():
-                temporary_path.unlink()
 
     def _cache_path(
         self,
@@ -390,6 +365,9 @@ def _deserialize_analysis(data: object) -> VisionPageAnalysis:
             data["unreadable_content"],
             "unreadable_content",
         ),
+        sections=_string_tuple(data.get("sections", []), "sections"),
+        summary=_string_value(data.get("summary", ""), "summary"),
+        structured_info=_structured_value(data.get("structured_info", {})),
         input_tokens=_optional_token_count(data.get("input_tokens")),
         output_tokens=_optional_token_count(data.get("output_tokens")),
     )
@@ -398,7 +376,10 @@ def _deserialize_analysis(data: object) -> VisionPageAnalysis:
 def _parse_page_analysis(data: dict[str, Any]) -> VisionPageAnalysis:
     return VisionPageAnalysis(
         headings=_string_tuple(data.get("headings", []), "headings"),
-        extracted_text=_string_value(data.get("extracted_text", ""), "extracted_text"),
+        extracted_text=_string_value(
+            data.get("recognized_text", data.get("extracted_text", "")),
+            "recognized_text",
+        ),
         visual_description=_string_value(
             data.get("visual_description", ""),
             "visual_description",
@@ -407,6 +388,9 @@ def _parse_page_analysis(data: dict[str, Any]) -> VisionPageAnalysis:
             data.get("unreadable_content", []),
             "unreadable_content",
         ),
+        sections=_string_tuple(data.get("sections", []), "sections"),
+        summary=_string_value(data.get("summary", ""), "summary"),
+        structured_info=_structured_value(data.get("structured_info", {})),
     )
 
 
@@ -422,6 +406,9 @@ def _with_allocated_usage(
         extracted_text=analysis.extracted_text,
         visual_description=analysis.visual_description,
         unreadable_content=analysis.unreadable_content,
+        sections=analysis.sections,
+        summary=analysis.summary,
+        structured_info=analysis.structured_info,
         input_tokens=_allocate_tokens(input_tokens, result_index, result_count),
         output_tokens=_allocate_tokens(output_tokens, result_index, result_count),
     )
@@ -448,6 +435,12 @@ def _string_tuple(value: object, field_name: str) -> tuple[str, ...]:
     if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
         raise ValueError(f"Gemini returned an invalid {field_name} field.")
     return tuple(item.strip() for item in value if item.strip())
+
+
+def _structured_value(value: object) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise ValueError("Gemini returned an invalid structured_info field.")
+    return value
 
 
 def _optional_token_count(value: object) -> int | None:

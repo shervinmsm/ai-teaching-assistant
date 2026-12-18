@@ -1,17 +1,22 @@
-"""Chunk PDF pages and persist a local, content-hash-based search index."""
+"""Index PDF pages into a persistent local SQLite cache."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
-import tempfile
+import sqlite3
 from typing import Protocol
 
+from knowledge.database import (
+    DocumentDatabase,
+    database_connection,
+    initialize_database,
+    utc_timestamp,
+)
 from knowledge.pdf_reader import PdfPage, PdfProcessingError, extract_pdf_pages
 from knowledge.vision import (
     ESTIMATED_INPUT_TOKENS_PER_PAGE,
@@ -29,7 +34,6 @@ from knowledge.vision import (
 
 CHUNK_CHARACTER_LIMIT = 1_000
 CHUNK_OVERLAP_CHARACTERS = 120
-INDEX_VERSION = 3
 
 
 @dataclass(frozen=True)
@@ -119,7 +123,7 @@ class _PageBatchAnalyzer(Protocol):
 
 
 class DocumentIndexer:
-    """Create and reuse a local JSON cache keyed by each PDF's SHA-256."""
+    """Detect changed pages, request approval, and persist indexed content."""
 
     def __init__(
         self,
@@ -129,8 +133,10 @@ class DocumentIndexer:
         vision_analyzer_factory: Callable[[], _PageBatchAnalyzer] = GeminiPageAnalyzer,
     ) -> None:
         self.cache_path = Path(cache_path) if cache_path else default_cache_path()
+        self.database_path = self.cache_path
+        self._database = DocumentDatabase(self.database_path)
         self._page_extractor = page_extractor
-        self._vision_cache = vision_cache or VisionPageCache()
+        self._legacy_vision_cache = vision_cache or VisionPageCache()
         self._vision_analyzer_factory = vision_analyzer_factory
 
     def prepare_vision_index(
@@ -138,54 +144,98 @@ class DocumentIndexer:
         pdf_paths: Iterable[str | Path],
     ) -> VisionIndexPlan:
         """Find uncached scanned pages without contacting Gemini."""
-        cache, cache_warning = self._load_cache()
-        paths = _normalize_paths(pdf_paths)
+        paths = [
+            path
+            for path in _normalize_paths(pdf_paths)
+            if path.suffix.casefold() == ".pdf"
+        ]
         path_hashes: list[tuple[str, str]] = []
         uncached_pages: list[VisionPageReference] = []
         cached_page_count = 0
-        warnings = [cache_warning] if cache_warning else []
+        warnings: list[str] = []
+        initialize_database(self.database_path)
 
-        for path in paths:
-            cache_key = str(path)
-            try:
-                file_hash = _sha256_file(path)
-            except OSError as error:
-                warnings.append(f"Could not read {path.name}: {error}")
-                continue
-            path_hashes.append((cache_key, file_hash))
-
-            cached_entry = cache.get(cache_key)
-            if (
-                cached_entry is not None
-                and cached_entry.get("sha256") == file_hash
-                and cached_entry.get("version") == INDEX_VERSION
-            ):
-                continue
-
-            try:
-                pages = self._page_extractor(path)
-                scanned_pages = {
-                    page.page_number for page in pages if page.requires_ocr
-                }
-                for rendered_page in iter_rendered_pdf_pages(path, scanned_pages):
-                    cached_analysis = self._vision_cache.get(
+        with database_connection(self.database_path) as connection:
+            for path in paths:
+                if path.suffix.casefold() != ".pdf":
+                    continue
+                cache_key = str(path)
+                try:
+                    file_hash = _sha256_file(path)
+                    cached_document = self._database.get_document(connection, path)
+                    if (
+                        cached_document is not None
+                        and cached_document["pdf_sha256"] == file_hash
+                        and cached_document["status"] == "ready"
+                    ):
+                        cached_page_rows = self._database.get_pages(
+                            connection,
+                            int(cached_document["document_id"]),
+                        )
+                        if (
+                            len(cached_page_rows) == cached_document["page_count"]
+                            and all(
+                                row["status"] == "ready"
+                                for row in cached_page_rows.values()
+                            )
+                        ):
+                            cached_page_count += sum(
+                                row["source"] == "gemini"
+                                for row in cached_page_rows.values()
+                            )
+                            path_hashes.append((cache_key, file_hash))
+                            continue
+                    pages = self._page_extractor(path)
+                    rendered_pages = {
+                        rendered.page_number: rendered
+                        for rendered in iter_rendered_pdf_pages(
+                            path,
+                            {
+                                page.page_number
+                                for page in pages
+                                if page.requires_ocr
+                            },
+                        )
+                    }
+                except (PdfProcessingError, OSError, ValueError) as error:
+                    warnings.append(f"Could not inspect {path.name}: {error}")
+                    continue
+                path_hashes.append((cache_key, file_hash))
+                document = self._database.get_document(connection, path)
+                database_pages = (
+                    self._database.get_pages(connection, int(document["document_id"]))
+                    if document is not None
+                    else {}
+                )
+                for page in pages:
+                    if not page.requires_ocr:
+                        continue
+                    rendered = rendered_pages[page.page_number]
+                    page_hash = _page_sha256(page, rendered.image_sha256)
+                    cached = database_pages.get(page.page_number)
+                    if (
+                        cached is not None
+                        and cached["page_sha256"] == page_hash
+                        and cached["status"] == "ready"
+                    ):
+                        cached_page_count += 1
+                        continue
+                    legacy_analysis = self._legacy_vision_cache.get(
                         path,
-                        rendered_page.page_number,
-                        rendered_page.image_sha256,
+                        page.page_number,
+                        rendered.image_sha256,
                     )
-                    if cached_analysis is not None:
+                    if legacy_analysis is not None:
                         cached_page_count += 1
                         continue
                     uncached_pages.append(
                         VisionPageReference(
                             document_path=cache_key,
                             document_name=path.name,
-                            page_number=rendered_page.page_number,
-                            image_sha256=rendered_page.image_sha256,
+                            page_number=page.page_number,
+                            image_sha256=rendered.image_sha256,
                         )
                     )
-            except (PdfProcessingError, VisionAnalysisError, OSError, ValueError) as error:
-                warnings.append(str(error))
 
         pages_per_document: dict[str, int] = {}
         for page in uncached_pages:
@@ -213,43 +263,15 @@ class DocumentIndexer:
         vision_plan: VisionIndexPlan | None = None,
         progress_callback: Callable[[VisionProgress], None] | None = None,
     ) -> IndexSnapshot:
-        cache, cache_warning = self._load_cache()
-        updated_cache: dict[str, dict[str, object]] = {}
-        documents: list[DocumentInfo] = []
-        chunks: list[DocumentChunk] = []
-        indexed_count = 0
-        reused_count = 0
-        warnings: list[str] = []
-        vision_analyzed_count = 0
-        vision_reused_count = 0
-        vision_input_tokens = 0
-        vision_output_tokens = 0
-        vision_cost_usd = 0.0
-        vision_cost_is_estimated = False
-        vision_completed_pages = 0
-        vision_batches_completed = 0
-        vision_total_pages = (
-            len(vision_plan.uncached_pages) if vision_plan is not None else 0
-        )
-        vision_total_batches = (
-            vision_plan.batch_count if vision_plan is not None else 0
-        )
-        if cache_warning:
-            warnings.append(cache_warning)
-        if vision_plan is not None:
-            warnings.extend(vision_plan.warnings)
-
-        paths = _normalize_paths(pdf_paths)
-        expected_hashes = (
-            dict(vision_plan.file_hashes) if vision_plan is not None else {}
-        )
-        if vision_plan is not None and tuple(str(path) for path in paths) != (
-            vision_plan.pdf_paths
-        ):
+        paths = [path for path in _normalize_paths(pdf_paths) if path.suffix.casefold() == ".pdf"]
+        path_strings = tuple(str(path) for path in paths)
+        if vision_plan is not None and path_strings != vision_plan.pdf_paths:
             raise PdfProcessingError(
                 "The PDF list changed after the vision estimate. Refresh the index "
                 "and confirm the updated estimate."
             )
+
+        expected_hashes = dict(vision_plan.file_hashes) if vision_plan else {}
         for path in paths:
             expected_hash = expected_hashes.get(str(path))
             if expected_hash is not None and _sha256_file(path) != expected_hash:
@@ -257,7 +279,6 @@ class DocumentIndexer:
                     f"{path.name} changed after the vision estimate. Refresh the "
                     "index and confirm the updated estimate."
                 )
-
         approved_pages = (
             {
                 (page.document_path, page.page_number, page.image_sha256)
@@ -266,227 +287,376 @@ class DocumentIndexer:
             if vision_plan is not None
             else None
         )
+
+        initialize_database(self.database_path)
+        documents: list[DocumentInfo] = []
+        chunks: list[DocumentChunk] = []
+        warnings = list(vision_plan.warnings) if vision_plan else []
+        indexed_count = 0
+        reused_count = 0
+        vision_analyzed_count = 0
+        vision_reused_count = 0
+        vision_input_tokens = 0
+        vision_output_tokens = 0
+        vision_cost_usd = 0.0
+        vision_cost_is_estimated = False
+        vision_completed_pages = 0
+        vision_batches_completed = 0
+        vision_total_pages = len(vision_plan.uncached_pages) if vision_plan else 0
+        vision_total_batches = vision_plan.batch_count if vision_plan else 0
         analyzer: _PageBatchAnalyzer | None = None
-        for path in paths:
-            if path.suffix.casefold() != ".pdf":
-                continue
-            cache_key = str(path)
-            try:
-                file_hash = _sha256_file(path)
-            except OSError as error:
-                info = DocumentInfo(
-                    path=cache_key,
-                    name=path.name,
-                    page_count=0,
-                    chunk_count=0,
-                    error=f"Could not read {path.name}: {error}",
-                )
-                documents.append(info)
-                warnings.append(info.error or f"Could not read {path.name}.")
-                continue
 
-            cached_entry = cache.get(cache_key)
-            if (
-                cached_entry is not None
-                and cached_entry.get("sha256") == file_hash
-                and cached_entry.get("version") == INDEX_VERSION
-            ):
-                try:
-                    info, cached_chunks = _deserialize_entry(cached_entry)
-                except (KeyError, TypeError, ValueError) as error:
-                    warnings.append(
-                        f"Rebuilding the cached index for {path.name}: {error}"
-                    )
-                else:
-                    documents.append(info)
-                    chunks.extend(cached_chunks)
-                    updated_cache[cache_key] = cached_entry
-                    reused_count += 1
-                    if info.error:
-                        warnings.append(info.error)
-                    continue
-
-            indexed_count += 1
-            try:
-                pages = self._page_extractor(path)
-                scanned_pages = {
-                    page.page_number: page
-                    for page in pages
-                    if page.requires_ocr
-                }
-                page_analyses: dict[int, VisionPageAnalysis] = {}
+        with database_connection(self.database_path) as connection:
+            self._database.delete_missing_documents(
+                connection,
+                tuple(str(path.resolve()) for path in paths),
+            )
+            connection.commit()
+            for path in paths:
+                cache_key = str(path)
                 pending_batch: list[tuple[PdfPage, RenderedPdfPage]] = []
-
-                def analyze_pending_batch() -> None:
-                    nonlocal analyzer
-                    nonlocal vision_analyzed_count
-                    nonlocal vision_input_tokens
-                    nonlocal vision_output_tokens
-                    nonlocal vision_cost_usd
-                    nonlocal vision_cost_is_estimated
-                    nonlocal vision_completed_pages
-                    nonlocal vision_batches_completed
-                    if not pending_batch:
-                        return
-                    if analyzer is None:
-                        analyzer = self._vision_analyzer_factory()
-                    batch_results = analyzer.analyze_batch(
-                        tuple(rendered for _, rendered in pending_batch)
-                    )
-                    if len(batch_results) != len(pending_batch):
-                        raise VisionAnalysisError(
-                            "Gemini returned an incomplete page batch; no page "
-                            "from that batch was cached."
-                        )
-                    for (scanned_page, rendered_page), analysis in zip(
-                        pending_batch,
-                        batch_results,
+                current_page_hashes: dict[int, str] = {}
+                try:
+                    file_hash = _sha256_file(path)
+                    old_document = self._database.get_document(connection, path)
+                    if (
+                        old_document is not None
+                        and old_document["pdf_sha256"] == file_hash
+                        and old_document["status"] == "ready"
                     ):
-                        self._vision_cache.save(
-                            path,
-                            scanned_page.page_number,
-                            rendered_page.image_sha256,
-                            analysis,
+                        cached_rows = self._database.get_pages(
+                            connection,
+                            int(old_document["document_id"]),
                         )
-                        page_analyses[scanned_page.page_number] = analysis
-                        vision_analyzed_count += 1
-                        input_count = analysis.input_tokens
-                        output_count = analysis.output_tokens
-                        if input_count is None or output_count is None:
-                            vision_cost_is_estimated = True
-                            input_count = ESTIMATED_INPUT_TOKENS_PER_PAGE
-                            output_count = ESTIMATED_OUTPUT_TOKENS_PER_PAGE
-                        vision_input_tokens += input_count
-                        vision_output_tokens += output_count
-                        vision_cost_usd += calculate_paid_tier_cost(
-                            input_count,
-                            output_count,
-                        )
-                    vision_completed_pages += len(pending_batch)
-                    vision_batches_completed += 1
-                    if progress_callback is not None:
-                        progress_callback(
-                            VisionProgress(
-                                completed_pages=vision_completed_pages,
-                                total_pages=vision_total_pages,
-                                input_tokens=vision_input_tokens,
-                                output_tokens=vision_output_tokens,
-                                cost_usd=vision_cost_usd,
-                                cost_is_estimated=vision_cost_is_estimated,
-                                batch_number=vision_batches_completed,
-                                batch_count=vision_total_batches,
+                        if (
+                            len(cached_rows) == old_document["page_count"]
+                            and all(
+                                row["status"] == "ready"
+                                for row in cached_rows.values()
                             )
-                        )
-                    pending_batch.clear()
-
-                if scanned_pages:
-                    for rendered_page in iter_rendered_pdf_pages(
-                        path,
-                        set(scanned_pages),
-                    ):
-                        scanned_page = scanned_pages[rendered_page.page_number]
-                        page_analysis = self._vision_cache.get(
+                        ):
+                            cached_pages = tuple(
+                                _page_from_database(
+                                    PdfPage(
+                                        page_number=int(row["page_number"]),
+                                        text=str(row["pdf_text_layer"]),
+                                        headings=tuple(
+                                            json.loads(str(row["headings_json"]))
+                                        ),
+                                        requires_ocr=row["source"] == "gemini",
+                                    ),
+                                    row,
+                                )
+                                for row in (
+                                    cached_rows[page_number]
+                                    for page_number in sorted(cached_rows)
+                                )
+                            )
+                            info, document_chunks = _index_pages(path, cached_pages)
+                            documents.append(info)
+                            chunks.extend(document_chunks)
+                            reused_count += 1
+                            vision_reused_count += sum(
+                                row["source"] == "gemini"
+                                for row in cached_rows.values()
+                            )
+                            continue
+                    pages = self._page_extractor(path)
+                    scanned_pages = {
+                        page.page_number: page
+                        for page in pages
+                        if page.requires_ocr
+                    }
+                    rendered_pages = {
+                        rendered.page_number: rendered
+                        for rendered in iter_rendered_pdf_pages(
                             path,
-                            scanned_page.page_number,
-                            rendered_page.image_sha256,
+                            set(scanned_pages),
                         )
-                        if page_analysis is not None:
-                            page_analyses[scanned_page.page_number] = page_analysis
+                    }
+                    old_pages = (
+                        self._database.get_pages(
+                            connection,
+                            int(old_document["document_id"]),
+                        )
+                        if old_document is not None
+                        else {}
+                    )
+                    active_document_id = self._database.begin_document(
+                        connection,
+                        path,
+                        path.name,
+                        file_hash,
+                        len(pages),
+                    )
+                    self._database.delete_pages_after(
+                        connection,
+                        active_document_id,
+                        len(pages),
+                    )
+                    connection.commit()
+
+                    current_page_hashes = {
+                        page.page_number: _page_sha256(
+                            page,
+                            rendered_pages[page.page_number].image_sha256
+                            if page.requires_ocr
+                            else "",
+                        )
+                        for page in pages
+                    }
+                    analysis_by_page: dict[int, VisionPageAnalysis] = {}
+                    cached_page_numbers: set[int] = set()
+                    page_results: list[PdfPage] = []
+
+                    for page in pages:
+                        page_hash = current_page_hashes[page.page_number]
+                        cached = old_pages.get(page.page_number)
+                        if (
+                            cached is not None
+                            and cached["page_sha256"] == page_hash
+                            and cached["status"] == "ready"
+                        ):
+                            cached_page_numbers.add(page.page_number)
+                            if cached["source"] == "gemini":
+                                analysis_by_page[page.page_number] = (
+                                    _analysis_from_database(cached)
+                                )
+                                vision_reused_count += 1
+                            continue
+
+                        if not page.requires_ocr:
+                            continue
+                        rendered = rendered_pages[page.page_number]
+                        legacy_analysis = self._legacy_vision_cache.get(
+                            path,
+                            page.page_number,
+                            rendered.image_sha256,
+                        )
+                        if legacy_analysis is not None:
+                            analysis_by_page[page.page_number] = legacy_analysis
                             vision_reused_count += 1
                             continue
-                        if not vision_approved or (
-                            approved_pages is not None
-                            and (
+
+                        page_was_approved = vision_approved and (
+                            approved_pages is None
+                            or (
                                 str(path),
-                                scanned_page.page_number,
-                                rendered_page.image_sha256,
+                                page.page_number,
+                                rendered.image_sha256,
                             )
-                            not in approved_pages
-                        ):
+                            in approved_pages
+                        )
+                        if page_was_approved:
+                            pending_batch.append((page, rendered))
+                        else:
+                            self._store_page(
+                                connection,
+                                active_document_id,
+                                page,
+                                page_hash,
+                                None,
+                                "awaiting_approval",
+                            )
+                            page_results.append(page)
+
+                    def analyze_pending_batch() -> None:
+                        nonlocal analyzer
+                        nonlocal vision_analyzed_count
+                        nonlocal vision_input_tokens
+                        nonlocal vision_output_tokens
+                        nonlocal vision_cost_usd
+                        nonlocal vision_cost_is_estimated
+                        nonlocal vision_completed_pages
+                        nonlocal vision_batches_completed
+                        if not pending_batch:
+                            return
+                        if analyzer is None:
+                            analyzer = self._vision_analyzer_factory()
+                        results = analyzer.analyze_batch(
+                            tuple(rendered for _, rendered in pending_batch)
+                        )
+                        if len(results) != len(pending_batch):
+                            raise VisionAnalysisError(
+                                "Gemini returned an incomplete page batch; no page "
+                                "from that batch was cached."
+                            )
+                        for (source_page, _), analysis in zip(pending_batch, results):
+                            analysis_by_page[source_page.page_number] = analysis
+                            self._store_page(
+                                connection,
+                                active_document_id,
+                                source_page,
+                                current_page_hashes[source_page.page_number],
+                                analysis,
+                                "ready",
+                            )
+                            vision_analyzed_count += 1
+                            input_count = analysis.input_tokens
+                            output_count = analysis.output_tokens
+                            if input_count is None or output_count is None:
+                                vision_cost_is_estimated = True
+                                input_count = ESTIMATED_INPUT_TOKENS_PER_PAGE
+                                output_count = ESTIMATED_OUTPUT_TOKENS_PER_PAGE
+                            vision_input_tokens += input_count
+                            vision_output_tokens += output_count
+                            vision_cost_usd += calculate_paid_tier_cost(
+                                input_count,
+                                output_count,
+                            )
+                        connection.commit()
+                        vision_completed_pages += len(pending_batch)
+                        vision_batches_completed += 1
+                        if progress_callback is not None:
+                            progress_callback(
+                                VisionProgress(
+                                    completed_pages=vision_completed_pages,
+                                    total_pages=vision_total_pages,
+                                    input_tokens=vision_input_tokens,
+                                    output_tokens=vision_output_tokens,
+                                    cost_usd=vision_cost_usd,
+                                    cost_is_estimated=vision_cost_is_estimated,
+                                    batch_number=vision_batches_completed,
+                                    batch_count=vision_total_batches,
+                                )
+                            )
+                        pending_batch.clear()
+
+                    pending_pages = tuple(pending_batch)
+                    pending_batch.clear()
+                    for start in range(0, len(pending_pages), VISION_BATCH_SIZE):
+                        pending_batch.extend(
+                            pending_pages[start : start + VISION_BATCH_SIZE]
+                        )
+                        analyze_pending_batch()
+
+                    for page in pages:
+                        page_hash = current_page_hashes[page.page_number]
+                        analysis = analysis_by_page.get(page.page_number)
+                        cached = old_pages.get(page.page_number)
+                        if page.page_number in cached_page_numbers and cached is not None:
+                            page_results.append(_page_from_database(page, cached))
                             continue
-                        pending_batch.append((scanned_page, rendered_page))
-                        if len(pending_batch) >= VISION_BATCH_SIZE:
-                            analyze_pending_batch()
-                    analyze_pending_batch()
+                        if page.requires_ocr and analysis is None:
+                            rendered = rendered_pages[page.page_number]
+                            analysis = self._legacy_vision_cache.get(
+                                path,
+                                page.page_number,
+                                rendered.image_sha256,
+                            )
+                        if analysis is not None:
+                            self._store_page(
+                                connection,
+                                active_document_id,
+                                page,
+                                page_hash,
+                                analysis,
+                                "ready",
+                            )
+                            searchable_text = analysis.searchable_text()
+                            page_results.append(
+                                replace(
+                                    page,
+                                    text="\n".join(
+                                        text
+                                        for text in (
+                                            page.text.strip(),
+                                            "\n".join(analysis.headings),
+                                            "\n".join(analysis.sections),
+                                            searchable_text,
+                                        )
+                                        if text
+                                    ),
+                                    headings=tuple(
+                                        dict.fromkeys(
+                                            (*page.headings, *analysis.headings)
+                                        )
+                                    ),
+                                    requires_ocr=bool(analysis.unreadable_content),
+                                    vision_analyzed=True,
+                                )
+                            )
+                        elif page.page_number not in {
+                            result.page_number for result in page_results
+                        }:
+                            self._store_page(
+                                connection,
+                                active_document_id,
+                                page,
+                                page_hash,
+                                None,
+                                "ready" if not page.requires_ocr else "awaiting_approval",
+                            )
+                            page_results.append(page)
 
-                analyzed_pages: list[PdfPage] = []
-                for page in pages:
-                    page_analysis = (
-                        page_analyses.get(page.page_number)
-                        if page.requires_ocr
-                        else None
+                    info, document_chunks = _index_pages(path, tuple(page_results))
+                    indexed_page_rows = self._database.get_pages(
+                        connection,
+                        active_document_id,
                     )
-                    if page_analysis is None:
-                        analyzed_pages.append(page)
-                        continue
-
-                    searchable_text = page_analysis.searchable_text()
-                    if not searchable_text and not page_analysis.headings:
-                        analyzed_pages.append(
-                            replace(page, vision_analyzed=True)
+                    has_unapproved_pages = any(
+                        row["status"] == "awaiting_approval"
+                        for row in indexed_page_rows.values()
+                    )
+                    self._database.finish_document(
+                        connection,
+                        active_document_id,
+                        "awaiting_approval" if has_unapproved_pages else "ready",
+                    )
+                    connection.commit()
+                    if old_document is not None and all(
+                        old_pages.get(page.page_number, {}).get("page_sha256")
+                        == current_page_hashes[page.page_number]
+                        and old_pages.get(page.page_number, {}).get("status")
+                        == "ready"
+                        for page in pages
+                    ):
+                        reused_count += 1
+                    else:
+                        indexed_count += 1
+                except (
+                    PdfProcessingError,
+                    VisionAnalysisError,
+                    OSError,
+                    ValueError,
+                    RuntimeError,
+                    sqlite3.Error,
+                ) as error:
+                    connection.rollback()
+                    info = DocumentInfo(
+                        path=cache_key,
+                        name=path.name,
+                        page_count=0,
+                        chunk_count=0,
+                        error=str(error),
+                    )
+                    document_chunks = ()
+                    existing = self._database.get_document(connection, path)
+                    if existing is not None:
+                        failed_document_id = int(existing["document_id"])
+                        for failed_page, _ in pending_batch:
+                            page_hash = current_page_hashes.get(failed_page.page_number)
+                            if page_hash is None:
+                                continue
+                            self._store_page(
+                                connection,
+                                failed_document_id,
+                                failed_page,
+                                page_hash,
+                                None,
+                                "error",
+                            )
+                        self._database.finish_document(
+                            connection,
+                            failed_document_id,
+                            "error",
+                            str(error),
                         )
-                        continue
-
-                    page_text = "\n".join(
-                        part
-                        for part in (
-                            page.text.strip(),
-                            "\n".join(page_analysis.headings),
-                            searchable_text,
-                        )
-                        if part
-                    )
-                    page_headings = tuple(
-                        dict.fromkeys((*page.headings, *page_analysis.headings))
-                    )
-                    analyzed_pages.append(
-                        replace(
-                            page,
-                            text=page_text,
-                            headings=page_headings,
-                            requires_ocr=bool(page_analysis.unreadable_content),
-                            vision_analyzed=True,
-                        )
-                    )
-
-                info, document_chunks = _index_pages(path, tuple(analyzed_pages))
-            except (
-                PdfProcessingError,
-                VisionAnalysisError,
-                OSError,
-                ValueError,
-                RuntimeError,
-                StopIteration,
-            ) as error:
-                info = DocumentInfo(
-                    path=cache_key,
-                    name=path.name,
-                    page_count=0,
-                    chunk_count=0,
-                    error=str(error),
-                )
-                document_chunks = ()
-
-            documents.append(info)
-            chunks.extend(document_chunks)
-            if info.error:
-                warnings.append(info.error)
-            has_all_page_analyses = not info.error and all(
-                not page.requires_ocr or page.vision_analyzed
-                for page in analyzed_pages
-            )
-            if has_all_page_analyses:
-                updated_cache[cache_key] = _serialize_entry(
-                    file_hash,
-                    info,
-                    document_chunks,
-                    tuple(analyzed_pages),
-                )
-
-        try:
-            self._write_cache(updated_cache)
-        except OSError as error:
-            warnings.append(f"Could not save the local document index: {error}")
+                        connection.commit()
+                documents.append(info)
+                chunks.extend(document_chunks)
+                if info.error:
+                    warnings.append(f"{path.name}: {info.error}")
 
         return IndexSnapshot(
             documents=tuple(documents),
@@ -502,54 +672,41 @@ class DocumentIndexer:
             vision_cost_is_estimated=vision_cost_is_estimated,
         )
 
-    def _load_cache(self) -> tuple[dict[str, dict[str, object]], str | None]:
-        if not self.cache_path.exists():
-            return {}, None
-        try:
-            data = json.loads(self.cache_path.read_text(encoding="utf-8"))
-            if data.get("version") != INDEX_VERSION or not isinstance(
-                data.get("documents"), dict
-            ):
-                return {}, "The saved document index has an unsupported format and will be rebuilt."
-            entries = data["documents"]
-            return (
-                {
-                    key: value
-                    for key, value in entries.items()
-                    if isinstance(key, str) and isinstance(value, dict)
-                },
-                None,
-            )
-        except (OSError, json.JSONDecodeError, AttributeError) as error:
-            return {}, f"The saved document index could not be read and will be rebuilt: {error}"
-
-    def _write_cache(self, documents: dict[str, dict[str, object]]) -> None:
-        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-        data = {"version": INDEX_VERSION, "documents": documents}
-        temporary_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=self.cache_path.parent,
-                prefix=f"{self.cache_path.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as temporary_file:
-                temporary_path = Path(temporary_file.name)
-                json.dump(data, temporary_file, ensure_ascii=False)
-            temporary_path.replace(self.cache_path)
-        finally:
-            if temporary_path is not None and temporary_path.exists():
-                temporary_path.unlink()
+    def _store_page(
+        self,
+        connection: sqlite3.Connection,
+        document_id: int,
+        page: PdfPage,
+        page_hash: str,
+        analysis: VisionPageAnalysis | None,
+        status: str,
+    ) -> None:
+        now = utc_timestamp()
+        self._database.upsert_page(
+            connection,
+            document_id=document_id,
+            page_number=page.page_number,
+            page_sha256=page_hash,
+            pdf_text_layer=page.text,
+            original_text=analysis.extracted_text if analysis else page.text,
+            headings=tuple(dict.fromkeys((*page.headings, *(analysis.headings if analysis else ())))),
+            sections=analysis.sections if analysis else (),
+            visual_description=analysis.visual_description if analysis else "",
+            ai_summary=analysis.summary if analysis else "",
+            structured_info=analysis.structured_info if analysis else {},
+            unreadable_content=analysis.unreadable_content if analysis else (),
+            source="gemini" if analysis else "pdf",
+            status=status,
+            processing_started_at=now if status == "ready" else None,
+            processed_at=now if status == "ready" else None,
+            input_tokens=analysis.input_tokens if analysis else None,
+            output_tokens=analysis.output_tokens if analysis else None,
+        )
 
 
 def default_cache_path() -> Path:
-    """Return a per-user cache path outside the project/repository."""
-    local_app_data = os.environ.get("LOCALAPPDATA")
-    if local_app_data:
-        return Path(local_app_data) / "ClassroomAI" / "document_index.json"
-    return Path.home() / ".classroomai" / "document_index.json"
+    """Return the requested SQLite cache location inside the project."""
+    return Path(__file__).resolve().parents[1] / "data" / "document_cache.db"
 
 
 def _sha256_file(path: Path) -> str:
@@ -564,6 +721,62 @@ def _normalize_paths(pdf_paths: Iterable[str | Path]) -> list[Path]:
     return sorted(
         {Path(path).resolve() for path in pdf_paths},
         key=lambda path: path.name.casefold(),
+    )
+
+
+def _page_sha256(page: PdfPage, image_sha256: str) -> str:
+    payload = json.dumps(
+        {
+            "text": page.text,
+            "headings": page.headings,
+            "requires_ocr": page.requires_ocr,
+            "image_sha256": image_sha256,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _analysis_from_database(row: dict[str, object]) -> VisionPageAnalysis:
+    return VisionPageAnalysis(
+        headings=tuple(json.loads(str(row["headings_json"]))),
+        extracted_text=str(row["original_text"]),
+        visual_description=str(row["visual_description"]),
+        unreadable_content=tuple(json.loads(str(row["unreadable_content_json"]))),
+        sections=tuple(json.loads(str(row["sections_json"]))),
+        summary=str(row["ai_summary"]),
+        structured_info=json.loads(str(row["structured_info_json"])),
+        input_tokens=_database_token_count(row["input_tokens"]),
+        output_tokens=_database_token_count(row["output_tokens"]),
+    )
+
+
+def _database_token_count(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value if value >= 0 else None
+    return None
+
+
+def _page_from_database(page: PdfPage, row: dict[str, object]) -> PdfPage:
+    if row["source"] != "gemini":
+        return page
+    analysis = _analysis_from_database(row)
+    return replace(
+        page,
+        text="\n".join(
+            text
+            for text in (
+                page.text.strip(),
+                "\n".join(analysis.headings),
+                "\n".join(analysis.sections),
+                analysis.searchable_text(),
+            )
+            if text
+        ),
+        headings=tuple(dict.fromkeys((*page.headings, *analysis.headings))),
+        requires_ocr=bool(analysis.unreadable_content),
+        vision_analyzed=True,
     )
 
 
@@ -674,75 +887,3 @@ def _split_text(
     if current:
         chunks.append(current)
     return tuple(chunk for chunk in chunks if chunk)
-
-
-def _serialize_entry(
-    file_hash: str,
-    info: DocumentInfo,
-    chunks: tuple[DocumentChunk, ...],
-    pages: tuple[PdfPage, ...],
-) -> dict[str, object]:
-    return {
-        "version": INDEX_VERSION,
-        "sha256": file_hash,
-        "document_name": info.name,
-        "pages": [
-            {
-                "page_number": page.page_number,
-                "text": page.text,
-                "headings": list(page.headings),
-                "vision_analyzed": page.vision_analyzed,
-                "requires_ocr": page.requires_ocr,
-            }
-            for page in pages
-        ],
-        "info": {
-            **asdict(info),
-            "ocr_pages": list(info.ocr_pages),
-        },
-        "chunks": [asdict(chunk) for chunk in chunks],
-    }
-
-
-def _deserialize_entry(
-    entry: dict[str, object],
-) -> tuple[DocumentInfo, tuple[DocumentChunk, ...]]:
-    info_data = entry["info"]
-    chunks_data = entry["chunks"]
-    if not isinstance(info_data, dict) or not isinstance(chunks_data, list):
-        raise ValueError("the cached document entry is incomplete")
-
-    info = DocumentInfo(
-        path=str(info_data["path"]),
-        name=str(info_data["name"]),
-        page_count=int(info_data["page_count"]),
-        chunk_count=int(info_data["chunk_count"]),
-        ocr_pages=tuple(int(page) for page in info_data.get("ocr_pages", [])),
-        error=(
-            str(info_data["error"])
-            if info_data.get("error") is not None
-            else None
-        ),
-        vision_page_count=int(info_data.get("vision_page_count", 0)),
-    )
-    chunks: list[DocumentChunk] = []
-    for chunk_data in chunks_data:
-        if not isinstance(chunk_data, dict):
-            raise ValueError("a cached passage is invalid")
-        chunks.append(
-            DocumentChunk(
-                chunk_id=str(chunk_data["chunk_id"]),
-                document_path=str(chunk_data["document_path"]),
-                document_name=str(chunk_data["document_name"]),
-                page_number=int(chunk_data["page_number"]),
-                heading=(
-                    str(chunk_data["heading"])
-                    if chunk_data.get("heading") is not None
-                    else None
-                ),
-                text=str(chunk_data["text"]),
-            )
-        )
-    if info.chunk_count != len(chunks):
-        raise ValueError("cached passage count does not match the document metadata")
-    return info, tuple(chunks)

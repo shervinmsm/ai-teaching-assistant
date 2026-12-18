@@ -16,10 +16,11 @@ import pymupdf
 from PySide6.QtWidgets import QApplication
 
 from audio.transcription import TranscriptSegment
+from knowledge.database import DocumentDatabase, database_connection, initialize_database
 from knowledge.indexer import DocumentChunk, DocumentIndexer, DocumentInfo
 from knowledge.manager import DocumentLibrary
 from knowledge.pdf_reader import extract_pdf_pages
-from knowledge.search import LocalDocumentSearch, tokenize
+from knowledge.search import LocalDocumentSearch, SQLiteDocumentSearch, tokenize
 from knowledge.vision import (
     GeminiPageAnalyzer,
     RenderedPdfPage,
@@ -283,6 +284,10 @@ class DocumentIndexAndSearchTests(unittest.TestCase):
                     )
                 )
                 self.assertFalse(managed_path.exists())
+                self.assertEqual(
+                    SQLiteDocumentSearch(root / "index.json").search("Newton"),
+                    (),
+                )
             finally:
                 library.close()
 
@@ -331,29 +336,40 @@ class GeminiVisionIndexTests(unittest.TestCase):
             self.assertEqual(snapshot.documents[0].ocr_pages, ())
             self.assertEqual(snapshot.chunks[0].document_name, path.name)
             self.assertEqual(snapshot.chunks[0].page_number, 1)
-            page_cache_file = page_cache._cache_path(
-                path,
-                1,
-                plan.uncached_pages[0].image_sha256,
+            initialize_database(root / "index.json")
+            database = DocumentDatabase(root / "index.json")
+            with database_connection(root / "index.json") as connection:
+                cached_document = database.get_document(connection, path)
+                self.assertIsNotNone(cached_document)
+                assert cached_document is not None
+                cached_page = database.get_page(
+                    connection,
+                    int(cached_document["document_id"]),
+                    1,
+                )
+            self.assertIsNotNone(cached_page)
+            assert cached_page is not None
+            self.assertEqual(cached_page["status"], "ready")
+            self.assertEqual(cached_page["source"], "gemini")
+            self.assertIn("کلروفیل", cached_page["original_text"])
+            self.assertEqual(
+                cached_page["ai_summary"],
+                "Photosynthesis converts light energy.",
             )
-            saved_page = json.loads(page_cache_file.read_text(encoding="utf-8"))
-            self.assertEqual(saved_page["document_name"], path.name)
-            self.assertEqual(saved_page["page_number"], 1)
-            self.assertIn("کلروفیل", saved_page["analysis"]["extracted_text"])
-            index_data = json.loads((root / "index.json").read_text(encoding="utf-8"))
-            cached_document = index_data["documents"][str(path.resolve())]
-            self.assertEqual(cached_document["document_name"], path.name)
-            self.assertEqual(cached_document["pages"][0]["page_number"], 1)
-            self.assertIn("کلروفیل", cached_document["pages"][0]["text"])
+            self.assertNotIn("Photosynthesis converts", cached_page["original_text"])
+            self.assertEqual(cached_page["page_number"], 1)
+            self.assertEqual(cached_page["input_tokens"], 100)
 
-            search = LocalDocumentSearch()
+            search = SQLiteDocumentSearch(root / "index.json")
             matches = search.search("کلروفیل نور", snapshot.chunks)
             self.assertEqual(matches[0].chunk.page_number, 1)
             self.assertIn("Photosynthesis", matches[0].chunk.heading or "")
             self.assertIn("Table with cells", matches[0].chunk.text)
+            summary_matches = search.search("converts", limit=3)
+            self.assertEqual(summary_matches[0].chunk.page_number, 1)
 
             second_indexer = DocumentIndexer(
-                root / "second-index.json",
+                root / "index.json",
                 vision_cache=page_cache,
                 vision_analyzer_factory=lambda: analyzer,
             )
@@ -392,15 +408,64 @@ class GeminiVisionIndexTests(unittest.TestCase):
                 [chunk.page_number for chunk in snapshot.chunks],
                 [1, 2, 3, 4, 5, 6],
             )
-            document_cache = json.loads(
-                (root / "index.json").read_text(encoding="utf-8")
-            )["documents"][str(path.resolve())]
-            self.assertEqual(
-                [page["page_number"] for page in document_cache["pages"]],
-                [1, 2, 3, 4, 5, 6],
+            with database_connection(root / "index.json") as connection:
+                document = DocumentDatabase(root / "index.json").get_document(
+                    connection,
+                    path,
+                )
+                self.assertIsNotNone(document)
+                assert document is not None
+                pages = DocumentDatabase(root / "index.json").get_pages(
+                    connection,
+                    int(document["document_id"]),
+                )
+            self.assertEqual(sorted(pages), [1, 2, 3, 4, 5, 6])
+            self.assertTrue(all(page["original_text"] for page in pages.values()))
+
+    def test_reprocesses_only_changed_scanned_pages_and_searches_persistently(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            path = root / "incremental-course.pdf"
+            _create_scanned_pdf(path, page_count=3)
+            analyzer = _FakeVisionAnalyzer()
+            database_path = root / "document_cache.db"
+            indexer = DocumentIndexer(
+                database_path,
+                vision_cache=VisionPageCache(root / "legacy-cache"),
+                vision_analyzer_factory=lambda: analyzer,
             )
+            initial_plan = indexer.prepare_vision_index((path,))
+            indexer.index_documents(
+                (path,),
+                vision_approved=True,
+                vision_plan=initial_plan,
+            )
+
+            _create_scanned_pdf(path, page_count=3, marked_pages=(2,))
+            changed_plan = indexer.prepare_vision_index((path,))
+
+            self.assertEqual(
+                [page.page_number for page in changed_plan.uncached_pages],
+                [2],
+            )
+            changed_snapshot = indexer.index_documents(
+                (path,),
+                vision_approved=True,
+                vision_plan=changed_plan,
+            )
+            self.assertEqual(analyzer.calls, [3, 1])
+            self.assertEqual(changed_snapshot.vision_analyzed_count, 1)
+            self.assertEqual(changed_snapshot.vision_reused_count, 2)
+
+            persistent_search = SQLiteDocumentSearch(database_path)
+            matches = persistent_search.search("converts", limit=3)
+            self.assertEqual(len(matches), 3)
             self.assertTrue(
-                all(page["text"] for page in document_cache["pages"])
+                all(match.chunk.document_name == path.name for match in matches)
+            )
+            self.assertEqual(
+                {match.chunk.page_number for match in matches},
+                {1, 2, 3},
             )
 
     def test_declining_vision_does_not_send_pages_or_cache_an_incomplete_index(self) -> None:
@@ -562,10 +627,14 @@ def _wait_until(
     return predicate()
 
 
-def _create_scanned_pdf(path: Path, page_count: int = 1) -> None:
+def _create_scanned_pdf(
+    path: Path,
+    page_count: int = 1,
+    marked_pages: tuple[int, ...] = (),
+) -> None:
     document = pymupdf.open()
     try:
-        for _ in range(page_count):
+        for page_number in range(1, page_count + 1):
             page = document.new_page()
             image = pymupdf.Pixmap(
                 pymupdf.csRGB,
@@ -574,6 +643,12 @@ def _create_scanned_pdf(path: Path, page_count: int = 1) -> None:
             )
             image.clear_with(255)
             page.insert_image(page.rect, stream=image.tobytes("png"))
+            if page_number in marked_pages:
+                page.draw_rect(
+                    pymupdf.Rect(20, 20, 80, 80),
+                    color=(1, 0, 0),
+                    fill=(1, 0, 0),
+                )
         document.save(path)
     finally:
         document.close()
@@ -594,6 +669,9 @@ class _FakeVisionAnalyzer:
                 extracted_text="Chlorophyll captures light. کلروفیل نور را جذب می‌کند",
                 visual_description="Table with cells.",
                 unreadable_content=(),
+                sections=("Light-dependent reactions",),
+                summary="Photosynthesis converts light energy.",
+                structured_info={"tables": [{"name": "cells"}]},
                 input_tokens=100,
                 output_tokens=50,
             )
