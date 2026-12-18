@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import os
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -9,7 +13,7 @@ from time import monotonic, sleep, time
 import unittest
 
 import numpy as np
-from PySide6.QtCore import QCoreApplication
+from PySide6.QtWidgets import QApplication
 
 from audio.transcription import TranscriptBuffer, TranscriptSegment, TranscriptionService
 
@@ -120,7 +124,7 @@ class TranscriptBufferTests(unittest.TestCase):
 class TranscriptionServiceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.application = QCoreApplication.instance() or QCoreApplication([])
+        cls.application = QApplication.instance() or QApplication([])
 
     def test_detects_language_switch_and_can_restart_capture(self) -> None:
         source = _FakeAudioSource()

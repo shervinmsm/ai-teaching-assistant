@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QCloseEvent, QFont
+from PySide6.QtGui import QCloseEvent, QFont, QGuiApplication
 from PySide6.QtWidgets import (
     QComboBox,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -14,6 +15,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -35,8 +37,16 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("ClassroomAI")
-        self.resize(1_050, 1_040)
-        self.setMinimumSize(900, 820)
+        screen = QGuiApplication.primaryScreen()
+        if screen is None:
+            self.resize(1_000, 800)
+        else:
+            available = screen.availableGeometry()
+            self.resize(
+                min(1_050, max(640, available.width() - 40)),
+                min(900, max(480, available.height() - 80)),
+            )
+        self.setMinimumSize(600, 480)
         self.setFont(QFont("Segoe UI", 10))
         self._listening_requested = False
         self._capture_active = False
@@ -181,7 +191,17 @@ class MainWindow(QMainWindow):
 
     def _build_layout(self) -> None:
         central_widget = QWidget()
-        root_layout = QVBoxLayout(central_widget)
+        main_layout = QVBoxLayout(central_widget)
+        main_layout.setContentsMargins(12, 12, 12, 12)
+        main_layout.setSpacing(10)
+
+        scroll_area = QScrollArea()
+        scroll_area.setObjectName("contentScrollArea")
+        scroll_area.setWidgetResizable(True)
+        scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+
+        content_widget = QWidget()
+        root_layout = QVBoxLayout(content_widget)
         root_layout.setContentsMargins(24, 20, 24, 20)
         root_layout.setSpacing(12)
 
@@ -254,8 +274,10 @@ class MainWindow(QMainWindow):
         root_layout.addWidget(settings_group)
         root_layout.addWidget(phase_note)
         root_layout.addStretch()
-        root_layout.addWidget(self.listen_button)
 
+        scroll_area.setWidget(content_widget)
+        main_layout.addWidget(scroll_area, 1)
+        main_layout.addWidget(self.listen_button)
         self.setCentralWidget(central_widget)
         self.setStyleSheet(
             "QMainWindow { background: #f8fafc; }"
