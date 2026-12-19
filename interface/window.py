@@ -866,16 +866,9 @@ class MainWindow(QMainWindow):
         )
         root_layout.addWidget(
             self._make_collapsible_section(
-                "Performance diagnostics",
-                performance_group,
-                "performance",
-            )
-        )
-        root_layout.addWidget(
-            self._make_collapsible_section(
-                "Course documents and lecture matches",
-                documents_group,
-                "documents",
+                "Local wake word",
+                wake_word_group,
+                "wakeWord",
             )
         )
         root_layout.addWidget(
@@ -887,9 +880,9 @@ class MainWindow(QMainWindow):
         )
         root_layout.addWidget(
             self._make_collapsible_section(
-                "Local wake word",
-                wake_word_group,
-                "wakeWord",
+                "Course documents and lecture matches",
+                documents_group,
+                "documents",
             )
         )
         root_layout.addWidget(
@@ -897,6 +890,13 @@ class MainWindow(QMainWindow):
                 "Assistant preferences",
                 settings_group,
                 "settings",
+            )
+        )
+        root_layout.addWidget(
+            self._make_collapsible_section(
+                "Performance diagnostics",
+                performance_group,
+                "performance",
             )
         )
         root_layout.addWidget(phase_note)

@@ -13,7 +13,13 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPalette
-from PySide6.QtWidgets import QApplication, QGroupBox, QScrollArea, QToolButton
+from PySide6.QtWidgets import (
+    QApplication,
+    QGroupBox,
+    QScrollArea,
+    QToolButton,
+    QWidget,
+)
 
 from ai.assistant import AssistantReply
 from ai.context import AssistantReference
@@ -131,6 +137,32 @@ class MainWindowLayoutTests(unittest.TestCase):
                 settings_toggle.arrowType(),
                 Qt.ArrowType.RightArrow,
             )
+        finally:
+            window.close()
+
+    def test_primary_sections_appear_before_lower_priority_sections(self) -> None:
+        window = self._create_window()
+        try:
+            content_surface = window.findChild(QWidget, "contentSurface")
+            assert content_surface is not None
+            content_layout = content_surface.layout()
+            assert content_layout is not None
+            section_names = (
+                "audioSection",
+                "transcriptionSection",
+                "wakeWordSection",
+                "assistantSection",
+                "documentsSection",
+                "settingsSection",
+                "performanceSection",
+            )
+            section_indices: list[int] = []
+            for section_name in section_names:
+                section = window.findChild(QWidget, section_name)
+                assert section is not None
+                section_indices.append(content_layout.indexOf(section))
+            self.assertNotIn(-1, section_indices)
+            self.assertEqual(section_indices, sorted(section_indices))
         finally:
             window.close()
 
