@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from queue import Queue
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -68,6 +69,23 @@ class MainWindowLayoutTests(unittest.TestCase):
             sleep(0.01)
         self.assertIn("PDF(s) found", window.document_status_label.text())
         return window
+
+    def _prepare_speech_watchdog(
+        self,
+        window: MainWindow,
+        *,
+        duration_seconds: float,
+        turn_id: int = 8,
+        generation: int = 3,
+    ) -> None:
+        window._voice_interaction_enabled = True
+        window._voice_turn_active = True
+        window._active_voice_turn_id = turn_id
+        window._active_speech_generation = generation
+        window._speech_audio_duration_seconds = duration_seconds
+        window._speech_playback_seen = True
+        window._playback_active = True
+        window._voice_speaking = True
 
     def test_listening_button_stays_visible_when_content_scrolls(self) -> None:
         window = self._create_window()
@@ -350,6 +368,197 @@ class MainWindowLayoutTests(unittest.TestCase):
             self.assertIn(
                 "Current answer",
                 window.assistant_conversation_view.toPlainText(),
+            )
+        finally:
+            window.close()
+
+    def test_six_second_speech_is_not_timed_out_after_five_seconds(self) -> None:
+        window = self._create_window()
+        try:
+            self._prepare_speech_watchdog(window, duration_seconds=6.0)
+            clock = 100.0
+            with (
+                patch("interface.window.monotonic", side_effect=lambda: clock),
+                patch.object(window._speech_completion_timer, "start"),
+            ):
+                window._speech_generation_completed(8, 3)
+                self.assertEqual(window._speech_completion_deadline, 107.0)
+                clock = 105.0
+                window._check_speech_playback_completion()
+
+            self.assertTrue(window._voice_turn_active)
+            self.assertNotIn(
+                "Speech error",
+                window.assistant_conversation_view.toPlainText(),
+            )
+        finally:
+            window.close()
+
+    def test_short_speech_keeps_the_existing_five_second_watchdog(self) -> None:
+        window = self._create_window()
+        try:
+            self._prepare_speech_watchdog(window, duration_seconds=2.0)
+            clock = 100.0
+            with (
+                patch("interface.window.monotonic", side_effect=lambda: clock),
+                patch.object(window._speech_completion_timer, "start"),
+            ):
+                window._speech_generation_completed(8, 3)
+
+            self.assertEqual(window._speech_completion_deadline, 105.0)
+        finally:
+            window.close()
+
+    def test_speech_chunk_duration_is_accumulated(self) -> None:
+        window = self._create_window()
+        try:
+            self._prepare_speech_watchdog(window, duration_seconds=0.0)
+            window.output_device_combo.addItem("Fake output", 1)
+            window.output_device_combo.setCurrentIndex(
+                window.output_device_combo.count() - 1
+            )
+            with (
+                patch.object(window.audio_manager, "select_output_device"),
+                patch.object(window.audio_manager, "queue_audio"),
+            ):
+                window._speech_audio_chunk_ready(
+                    np.ones(24_000, dtype=np.float32),
+                    24_000,
+                    8,
+                    3,
+                )
+                window._speech_audio_chunk_ready(
+                    np.ones(12_000, dtype=np.float32),
+                    24_000,
+                    8,
+                    3,
+                )
+
+            self.assertEqual(window._speech_audio_duration_seconds, 1.5)
+        finally:
+            window.close()
+
+    def test_long_speech_finishes_after_its_actual_duration(self) -> None:
+        window = self._create_window()
+        try:
+            self._prepare_speech_watchdog(window, duration_seconds=6.0)
+            clock = 100.0
+            with (
+                patch("interface.window.monotonic", side_effect=lambda: clock),
+                patch.object(window._speech_completion_timer, "start"),
+            ):
+                window._speech_generation_completed(8, 3)
+                clock = 106.5
+                window._playback_active = False
+                with (
+                    patch.object(window.audio_manager, "stop_playback"),
+                    patch.object(
+                        window.wake_word_service,
+                        "return_to_wake_listening",
+                    ),
+                ):
+                    window._check_speech_playback_completion()
+
+            self.assertFalse(window._voice_turn_active)
+            self.assertNotIn(
+                "Speech error",
+                window.assistant_conversation_view.toPlainText(),
+            )
+        finally:
+            window.close()
+
+    def test_speech_that_never_starts_times_out(self) -> None:
+        window = self._create_window()
+        try:
+            self._prepare_speech_watchdog(window, duration_seconds=0.0)
+            window._speech_playback_seen = False
+            window._playback_active = False
+            window._voice_speaking = False
+            clock = 100.0
+            with (
+                patch("interface.window.monotonic", side_effect=lambda: clock),
+                patch.object(window._speech_completion_timer, "start"),
+                patch.object(window, "_finish_voice_turn") as finish_turn,
+            ):
+                window._speech_generation_completed(8, 3)
+                clock = 105.0
+                window._check_speech_playback_completion()
+
+            finish_turn.assert_called_once()
+            self.assertIn(
+                "Gemini generated speech, but the selected audio output did not play it.",
+                finish_turn.call_args.args[1],
+            )
+        finally:
+            window.close()
+
+    def test_stuck_speech_playback_times_out_after_duration_and_grace(self) -> None:
+        window = self._create_window()
+        try:
+            self._prepare_speech_watchdog(window, duration_seconds=6.0)
+            clock = 100.0
+            with (
+                patch("interface.window.monotonic", side_effect=lambda: clock),
+                patch.object(window._speech_completion_timer, "start"),
+                patch.object(window, "_finish_voice_turn") as finish_turn,
+            ):
+                window._speech_generation_completed(8, 3)
+                clock = 106.9
+                window._check_speech_playback_completion()
+                finish_turn.assert_not_called()
+                clock = 107.0
+                window._check_speech_playback_completion()
+
+            finish_turn.assert_called_once()
+        finally:
+            window.close()
+
+    def test_stale_speech_completion_cannot_end_newer_request(self) -> None:
+        window = self._create_window()
+        try:
+            self._prepare_speech_watchdog(
+                window,
+                duration_seconds=6.0,
+                turn_id=8,
+                generation=3,
+            )
+            clock = 100.0
+            with (
+                patch("interface.window.monotonic", side_effect=lambda: clock),
+                patch.object(window._speech_completion_timer, "start") as start_timer,
+            ):
+                window._speech_generation_completed(7, 2)
+                start_timer.assert_not_called()
+                self.assertFalse(window._speech_generation_finished)
+
+                window._speech_generation_completed(8, 3)
+                start_timer.assert_called_once()
+                self.assertEqual(window._speech_completion_deadline, 107.0)
+                clock = 107.0
+                window._speech_generation_completed(7, 2)
+
+            self.assertTrue(window._voice_turn_active)
+            self.assertEqual(window._active_voice_turn_id, 8)
+            self.assertEqual(window._active_speech_generation, 3)
+        finally:
+            window.close()
+
+    def test_audio_input_queue_overflow_is_reported_explicitly(self) -> None:
+        window = self._create_window()
+        try:
+            overflow_queue: Queue[tuple[np.ndarray, int]] = Queue(maxsize=1)
+            overflow_queue.put((np.ones(1, dtype=np.float32), 24_000))
+            errors: list[str] = []
+            window.audio_manager.error_occurred.connect(errors.append)
+            with patch.object(window.audio_manager, "_audio_queue", overflow_queue):
+                window.audio_manager.queue_audio(
+                    np.ones(1, dtype=np.float32),
+                    24_000,
+                )
+
+            self.assertIn(
+                "Audio input queue is full; the chunk was dropped.",
+                errors,
             )
         finally:
             window.close()

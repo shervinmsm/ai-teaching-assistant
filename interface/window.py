@@ -79,6 +79,8 @@ from networking.gemini_proxy import (
     save_socks5_settings,
 )
 DOCUMENTS_DIRECTORY = Path(__file__).resolve().parents[1] / "documents"
+SPEECH_PLAYBACK_MIN_WATCHDOG_SECONDS = 5.0
+SPEECH_PLAYBACK_DRAIN_GRACE_SECONDS = 1.0
 
 
 def _apply_light_palette() -> None:
@@ -161,6 +163,7 @@ class MainWindow(QMainWindow):
         self._voice_speaking = False
         self._speech_generation_finished = False
         self._speech_playback_seen = False
+        self._speech_audio_duration_seconds = 0.0
         self._voice_resume_transcription = False
         self._speech_completion_deadline = 0.0
         self._active_assistant_generation: int | None = None
@@ -1390,6 +1393,8 @@ class MainWindow(QMainWindow):
         self._speech_completion_timer.stop()
         self._speech_generation_finished = False
         self._speech_playback_seen = False
+        self._speech_audio_duration_seconds = 0.0
+        self._speech_completion_deadline = 0.0
         self._voice_speaking = False
 
     def _voice_question_ready(
@@ -1516,6 +1521,9 @@ class MainWindow(QMainWindow):
         )
         self.audio_manager.select_output_device(output_device)
         self.audio_manager.queue_audio(audio, sample_rate)
+        self._speech_audio_duration_seconds += (
+            samples.shape[0] / sample_rate
+        )
 
     def _speech_generation_completed(self, turn_id: int, generation: int) -> None:
         if (
@@ -1531,7 +1539,12 @@ class MainWindow(QMainWindow):
                 "Answer finished. Waiting for the wake phrase.",
             )
             return
-        self._speech_completion_deadline = monotonic() + 5.0
+        playback_timeout = max(
+            SPEECH_PLAYBACK_MIN_WATCHDOG_SECONDS,
+            self._speech_audio_duration_seconds
+            + SPEECH_PLAYBACK_DRAIN_GRACE_SECONDS,
+        )
+        self._speech_completion_deadline = monotonic() + playback_timeout
         self._speech_completion_timer.start()
 
     def _check_speech_playback_completion(self) -> None:
@@ -1603,6 +1616,8 @@ class MainWindow(QMainWindow):
         self._speech_completion_timer.stop()
         self._speech_generation_finished = False
         self._speech_playback_seen = False
+        self._speech_audio_duration_seconds = 0.0
+        self._speech_completion_deadline = 0.0
         self.voice_stop_button.setEnabled(False)
         if was_speaking:
             self.audio_manager.stop_playback()
@@ -2220,6 +2235,7 @@ class MainWindow(QMainWindow):
         ):
             self._speech_generation_finished = False
             self._speech_playback_seen = False
+            self._speech_audio_duration_seconds = 0.0
             self._voice_speaking = False
             if not self.speech_service.speak(
                 result.answer,
