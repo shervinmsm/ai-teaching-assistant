@@ -6,4 +6,5 @@ numpy
 scipy
 faster-whisper
 pvporcupine
+vosk
 PySide6-Essentials>=6.8,<7

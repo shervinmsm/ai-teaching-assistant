@@ -20,6 +20,7 @@ from audio.playback import (
 )
 
 MAX_PENDING_COMMANDS = 64
+MAX_CAPTURE_SUBSCRIBER_CHUNKS = 64
 
 
 class _UiEventPublisher:
@@ -46,6 +47,7 @@ class _AudioWorker:
         shutdown_event: Event,
         publish_event: Callable[..., None],
         publish_level: Callable[[str, float], None],
+        publish_capture_chunk: Callable[[np.ndarray, float], None],
     ) -> None:
         self._audio_queue = audio_queue
         self._commands = commands
@@ -53,6 +55,7 @@ class _AudioWorker:
         self._shutdown_event = shutdown_event
         self._playback_finished_event = Event()
         self._publish_level = publish_level
+        self._publish_capture_chunk = publish_capture_chunk
         self.devices_ready = _UiEventPublisher(publish_event, "devices_ready")
         self.capture_buffer_changed = _UiEventPublisher(
             publish_event,
@@ -285,6 +288,13 @@ class _AudioWorker:
             self.capture_state_changed.emit(False, 0, False)
             self.error_occurred.emit("Select an available input device first.")
             return False
+        if self._capture is not None and self._capture.is_running:
+            self.capture_state_changed.emit(
+                True,
+                self._capture.sample_rate,
+                self._capture_requested,
+            )
+            return True
         if self._playback is not None and self._playback.is_playing:
             self._capture_requested = True
             self._resume_capture_after_playback = True
@@ -298,6 +308,7 @@ class _AudioWorker:
                 "input_level_changed",
                 float(level),
             ),
+            on_chunk=self._publish_capture_chunk,
         )
         try:
             actual_rate = capture.start()
@@ -419,6 +430,8 @@ class AudioManager(QObject):
         super().__init__()
         self._capture_buffer: AudioCapture | None = None
         self._capture_buffer_lock = Lock()
+        self._capture_subscribers: set[Queue[tuple[np.ndarray, float]]] = set()
+        self._capture_subscribers_lock = Lock()
         self._audio_queue: Queue[tuple[np.ndarray, int]] = Queue(
             maxsize=MAX_QUEUED_CHUNKS
         )
@@ -439,6 +452,7 @@ class AudioManager(QObject):
             self._shutdown_event,
             self._post_ui_event,
             self._post_audio_level,
+            self._publish_capture_chunk,
         )
 
         self._poll_timer = QTimer(self)
@@ -509,6 +523,43 @@ class AudioManager(QObject):
 
     def stop_capture(self) -> None:
         self._submit("stop_capture")
+
+    def subscribe_capture_chunks(self) -> Queue[tuple[np.ndarray, float]]:
+        """Return a bounded, independent copy stream without opening a new device."""
+        subscriber: Queue[tuple[np.ndarray, float]] = Queue(
+            maxsize=MAX_CAPTURE_SUBSCRIBER_CHUNKS
+        )
+        with self._capture_subscribers_lock:
+            self._capture_subscribers.add(subscriber)
+        return subscriber
+
+    def unsubscribe_capture_chunks(
+        self,
+        subscriber: Queue[tuple[np.ndarray, float]],
+    ) -> None:
+        with self._capture_subscribers_lock:
+            self._capture_subscribers.discard(subscriber)
+        while True:
+            try:
+                subscriber.get_nowait()
+            except Empty:
+                return
+
+    def _publish_capture_chunk(self, samples: np.ndarray, captured_at: float) -> None:
+        with self._capture_subscribers_lock:
+            subscribers = tuple(self._capture_subscribers)
+        for subscriber in subscribers:
+            try:
+                subscriber.put_nowait((samples.copy(), captured_at))
+            except Full:
+                try:
+                    subscriber.get_nowait()
+                except Empty:
+                    continue
+                try:
+                    subscriber.put_nowait((samples.copy(), captured_at))
+                except Full:
+                    continue
 
     def play_test_tone(self) -> None:
         self._submit("test_tone")

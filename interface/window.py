@@ -16,6 +16,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QFormLayout,
     QFrame,
@@ -39,6 +40,7 @@ from ai.assistant import AssistantReply, AssistantService
 from audio.devices import AudioDevice, AudioDevices
 from audio.manager import AudioManager
 from audio.transcription import TranscriptSegment, TranscriptionService
+from audio.wake_word import WakeWordService
 from config import (
     DEFAULT_LANGUAGE,
     DEFAULT_RESPONSE_STYLE,
@@ -121,6 +123,8 @@ class MainWindow(QMainWindow):
         self._startup_scan_attempts = 0
         self._pending_transcription_start = False
         self._transcription_error = False
+        self._wake_word_enabled = False
+        self._wake_audio_subscription = None
 
         self.input_device_combo = QComboBox()
         self.input_device_combo.setObjectName("inputDeviceCombo")
@@ -245,6 +249,33 @@ class MainWindow(QMainWindow):
         self.assistant_clear_button.clicked.connect(
             self._clear_assistant_conversation
         )
+        self.wake_word_enabled_checkbox = QCheckBox(
+            "Enable local wake-word detection"
+        )
+        self.wake_word_enabled_checkbox.setObjectName("wakeWordEnabledCheckbox")
+        self.wake_word_enabled_checkbox.setToolTip(
+            "Uses the selected microphone and a local Vosk model. The detector "
+            "does not send audio to Gemini."
+        )
+        self.wake_word_enabled_checkbox.toggled.connect(
+            self._set_wake_word_enabled
+        )
+        self.wake_word_status_label = QLabel("Stopped")
+        self.wake_word_status_label.setObjectName("wakeWordStatusLabel")
+        self.wake_word_status_label.setWordWrap(True)
+        self.wake_word_activation_label = QLabel("Assistant not activated")
+        self.wake_word_activation_label.setObjectName("wakeWordActivationLabel")
+        self.manual_activation_button = QPushButton("Activate assistant")
+        self.manual_activation_button.setObjectName("manualActivationButton")
+        self.manual_activation_button.clicked.connect(
+            self._manual_assistant_activation
+        )
+        self._activation_reset_timer = QTimer(self)
+        self._activation_reset_timer.setSingleShot(True)
+        self._activation_reset_timer.setInterval(5_000)
+        self._activation_reset_timer.timeout.connect(
+            self._reset_assistant_activation
+        )
         self.document_search_timer = QTimer(self)
         self.document_search_timer.setSingleShot(True)
         self.document_search_timer.setInterval(850)
@@ -284,6 +315,16 @@ class MainWindow(QMainWindow):
         )
         self.audio_manager.output_selection_rejected.connect(
             self._restore_output_selection
+        )
+        self.wake_word_service = WakeWordService()
+        self.wake_word_service.status_changed.connect(
+            self._wake_word_status_changed
+        )
+        self.wake_word_service.wake_word_detected.connect(
+            self._wake_word_detected
+        )
+        self.wake_word_service.error_occurred.connect(
+            self._wake_word_failed
         )
         self.transcription_service = TranscriptionService(self.audio_manager)
         self.transcription_service.status_changed.connect(
@@ -339,6 +380,9 @@ class MainWindow(QMainWindow):
         self._startup_retry_timer.setInterval(350)
         self._startup_retry_timer.timeout.connect(self._retry_startup_device_scan)
         self._startup_retry_timer.start()
+        self._wake_recovery_timer = QTimer(self)
+        self._wake_recovery_timer.setInterval(3_000)
+        self._wake_recovery_timer.timeout.connect(self._retry_wake_word_capture)
         QTimer.singleShot(100, self.refresh_audio_devices)
 
     @staticmethod
@@ -459,6 +503,24 @@ class MainWindow(QMainWindow):
         assistant_actions.addWidget(self.assistant_send_button)
         assistant_layout.addLayout(assistant_actions)
 
+        wake_word_group = QGroupBox("Local wake word")
+        wake_word_layout = QVBoxLayout(wake_word_group)
+        wake_word_layout.setSpacing(8)
+        wake_word_layout.addWidget(self.wake_word_enabled_checkbox)
+        wake_word_layout.addWidget(self.wake_word_status_label)
+        activation_row = QHBoxLayout()
+        activation_row.addWidget(self.wake_word_activation_label)
+        activation_row.addStretch()
+        activation_row.addWidget(self.manual_activation_button)
+        wake_word_layout.addLayout(activation_row)
+        wake_word_note = QLabel(
+            "“Gemini, speak” is detected locally. If live transcription is also "
+            "running, its separate audio stream continues to Gemini."
+        )
+        wake_word_note.setWordWrap(True)
+        wake_word_note.setStyleSheet("color: #475467; font-size: 9pt;")
+        wake_word_layout.addWidget(wake_word_note)
+
         phase_note = QLabel(
             "Microphone audio is streamed to Google's Gemini Live API for "
             "transcription. When you ask Gemini a question, recent transcript "
@@ -477,6 +539,7 @@ class MainWindow(QMainWindow):
         root_layout.addWidget(transcription_group, 1)
         root_layout.addWidget(documents_group)
         root_layout.addWidget(assistant_group)
+        root_layout.addWidget(wake_word_group)
         root_layout.addWidget(settings_group)
         root_layout.addWidget(phase_note)
         root_layout.addStretch()
@@ -591,6 +654,13 @@ class MainWindow(QMainWindow):
             self.device_error_label.clear()
         elif not self.device_error_label.text():
             self.device_error_label.setText("No audio devices are currently available.")
+        if (
+            self._wake_word_enabled
+            and input_index is not None
+            and not self._capture_active
+            and not self._playback_active
+        ):
+            self.audio_manager.start_capture()
 
     @staticmethod
     def _preferred_device(
@@ -658,12 +728,14 @@ class MainWindow(QMainWindow):
         elif self._listening_requested:
             self._pending_transcription_start = False
             self._listening_requested = False
-            self.audio_manager.stop_capture()
+            if not self._wake_word_enabled:
+                self.audio_manager.stop_capture()
             self.transcription_service.stop_capture()
             self.listen_button.setText("Start listening")
             self.listen_button.setEnabled(
                 self.input_device_combo.currentData() is not None
             )
+            self._update_status()
         else:
             if self.input_device_combo.currentData() is None:
                 self._show_audio_error("Select an available microphone first.")
@@ -692,10 +764,16 @@ class MainWindow(QMainWindow):
     ) -> None:
         self._capture_active = active
         self._sample_rate = sample_rate
-        self._listening_requested = requested
+        self.wake_word_service.set_capture_state(active, sample_rate)
+        if active:
+            self._wake_recovery_timer.stop()
+        elif self._wake_word_enabled:
+            self._wake_recovery_timer.start()
+        if not active and not requested and self._listening_requested:
+            self._listening_requested = False
         self.listen_button.setText(
             "Stop listening"
-            if requested
+            if self._listening_requested
             else (
                 "Cancel startup"
                 if self._pending_transcription_start
@@ -703,19 +781,21 @@ class MainWindow(QMainWindow):
             )
         )
         self.listen_button.setEnabled(
-            requested
+            self._listening_requested
             or self._pending_transcription_start
             or self.input_device_combo.currentData() is not None
         )
         if not active:
             self.input_level_bar.setValue(0)
-            if requested:
+            if self._listening_requested and requested:
                 self.transcription_service.pause_capture()
-            elif not self._transcription_error:
+            elif not self._transcription_error and not self._pending_transcription_start:
                 self.transcription_service.stop_capture()
-        elif requested:
+        elif self._listening_requested:
             self._transcription_error = False
             self.transcription_service.start_capture(sample_rate)
+        elif not self._pending_transcription_start:
+            self.transcription_service.stop_capture()
         self._update_status()
 
     def _transcription_model_ready(self) -> None:
@@ -729,6 +809,71 @@ class MainWindow(QMainWindow):
             self.input_device_combo.currentData()
         )
         self.audio_manager.start_capture()
+
+    def _set_wake_word_enabled(self, enabled: bool) -> None:
+        if enabled:
+            self._wake_word_enabled = True
+            self._wake_recovery_timer.start()
+            self._wake_audio_subscription = (
+                self.audio_manager.subscribe_capture_chunks()
+            )
+            self.wake_word_service.enable(self._wake_audio_subscription)
+            self.audio_manager.select_input_device(
+                self.input_device_combo.currentData()
+            )
+            self.audio_manager.start_capture()
+            return
+
+        self._wake_word_enabled = False
+        self._wake_recovery_timer.stop()
+        self.wake_word_service.disable()
+        self.wake_word_service.set_capture_state(False)
+        if self._wake_audio_subscription is not None:
+            self.audio_manager.unsubscribe_capture_chunks(
+                self._wake_audio_subscription
+            )
+            self._wake_audio_subscription = None
+        if not self._listening_requested:
+            self.audio_manager.stop_capture()
+        self._update_status()
+
+    def _retry_wake_word_capture(self) -> None:
+        if (
+            self._wake_word_enabled
+            and not self._capture_active
+            and not self._playback_active
+        ):
+            self.audio_manager.refresh_devices()
+
+    def _wake_word_status_changed(self, status: str) -> None:
+        self.wake_word_status_label.setText(status)
+        self.wake_word_status_label.setToolTip(status)
+
+    def _wake_word_detected(self) -> None:
+        self._activate_assistant("Wake phrase detected")
+
+    def _manual_assistant_activation(self) -> None:
+        self._activate_assistant("Manually activated")
+
+    def _activate_assistant(self, reason: str) -> None:
+        self.wake_word_activation_label.setText(f"{reason} — enter your question.")
+        self.wake_word_activation_label.setStyleSheet(
+            "color: #027a48; font-weight: 600;"
+        )
+        self.assistant_question_input.setFocus(Qt.FocusReason.OtherFocusReason)
+        self._activation_reset_timer.start()
+
+    def _reset_assistant_activation(self) -> None:
+        self.wake_word_activation_label.setText("Assistant not activated")
+        self.wake_word_activation_label.setStyleSheet("")
+
+    def _wake_word_failed(self, message: str) -> None:
+        self.device_error_label.setText(message)
+        self.wake_word_enabled_checkbox.blockSignals(True)
+        self.wake_word_enabled_checkbox.setChecked(False)
+        self.wake_word_enabled_checkbox.blockSignals(False)
+        self._set_wake_word_enabled(False)
+        self._wake_word_status_changed(message)
 
     def _transcription_status_changed(self, status: str, detail: str) -> None:
         self._set_transcription_status(status, detail)
@@ -1045,7 +1190,9 @@ class MainWindow(QMainWindow):
         )
         self.device_error_label.setText(message)
         self._set_transcription_status("Error", message)
-        self.audio_manager.stop_capture()
+        if not self._wake_word_enabled:
+            self.audio_manager.stop_capture()
+        self._update_status()
 
     def _playback_state_changed(self, active: bool) -> None:
         self._playback_active = active
@@ -1062,12 +1209,24 @@ class MainWindow(QMainWindow):
             text = "Speaking"
             color = "#175cd3"
             background = "#eff8ff"
-        elif self._capture_active:
+        elif self._capture_active and self._listening_requested:
             text = f"Listening · {self._sample_rate:,} Hz"
+            color = "#027a48"
+            background = "#ecfdf3"
+        elif self._capture_active and self._wake_word_enabled:
+            text = f"Wake word · {self._sample_rate:,} Hz"
+            color = "#027a48"
+            background = "#ecfdf3"
+        elif self._capture_active:
+            text = f"Microphone active · {self._sample_rate:,} Hz"
             color = "#027a48"
             background = "#ecfdf3"
         elif self._listening_requested:
             text = "Listening paused"
+            color = "#b54708"
+            background = "#fffaeb"
+        elif self._wake_word_enabled:
+            text = "Wake word waiting"
             color = "#b54708"
             background = "#fffaeb"
         else:
@@ -1091,5 +1250,10 @@ class MainWindow(QMainWindow):
         self.document_library.close()
         self.assistant_service.shutdown()
         self.transcription_service.shutdown()
+        self.wake_word_service.shutdown()
+        if self._wake_audio_subscription is not None:
+            self.audio_manager.unsubscribe_capture_chunks(
+                self._wake_audio_subscription
+            )
         self.audio_manager.shutdown()
         super().closeEvent(event)

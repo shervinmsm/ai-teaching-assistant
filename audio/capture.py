@@ -23,11 +23,13 @@ class AudioCapture:
         sample_rate: int = DEFAULT_SAMPLE_RATE,
         chunk_frames: int = DEFAULT_CHUNK_FRAMES,
         on_level: Callable[[float], None] | None = None,
+        on_chunk: Callable[[np.ndarray, float], None] | None = None,
     ) -> None:
         self.device_index = device_index
         self.sample_rate = sample_rate
         self.chunk_frames = chunk_frames
         self._on_level = on_level
+        self._on_chunk = on_chunk
         self._stream: sd.InputStream | None = None
         self._chunks: Queue[tuple[np.ndarray, float]] = Queue(
             maxsize=MAX_QUEUED_CHUNKS
@@ -126,6 +128,9 @@ class AudioCapture:
             except Empty:
                 pass
             self._chunks.put_nowait((chunk, captured_at))
+
+        if self._on_chunk is not None:
+            self._on_chunk(chunk, captured_at)
 
         rms = float(np.sqrt(np.mean(np.square(chunk))))
         if self._on_level is not None:

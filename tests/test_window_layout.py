@@ -96,6 +96,18 @@ class MainWindowLayoutTests(unittest.TestCase):
             self.assertIn("Gemini Live API", window.listen_button.toolTip())
             self.assertIn("does not save audio", window.listen_button.toolTip())
             self.assertIn("$0.0064", window.transcription_usage_label.toolTip())
+            self.assertTrue(window.wake_word_enabled_checkbox.isEnabled())
+            self.assertTrue(window.manual_activation_button.isEnabled())
+            self.assertIn("local Vosk", window.wake_word_enabled_checkbox.toolTip())
+        finally:
+            window.close()
+
+    def test_manual_activation_prepares_existing_question_input(self) -> None:
+        window = self._create_window()
+        try:
+            window._manual_assistant_activation()
+            self.assertIn("Manually activated", window.wake_word_activation_label.text())
+            self.assertIn("enter your question", window.wake_word_activation_label.text())
         finally:
             window.close()
 

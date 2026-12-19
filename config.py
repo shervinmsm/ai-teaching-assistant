@@ -5,6 +5,7 @@ DEFAULT_LANGUAGE = "English"
 LANGUAGES = ("English", "Persian (فارسی)", "Mixed (فارسی + English)")
 DEFAULT_RESPONSE_STYLE = "Concise"
 RESPONSE_STYLES = ("Concise", "Balanced")
+WAKE_WORD_COOLDOWN_SECONDS = 4.0
 
 GEMINI_ASSISTANT_MODEL = "gemini-3.8-flash"
 ASSISTANT_MAX_QUESTION_CHARACTERS = 2_000
