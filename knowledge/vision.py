@@ -11,6 +11,8 @@ from typing import Any, Iterator, Sequence
 
 import pymupdf
 
+from networking.gemini_proxy import create_gemini_client
+
 VISION_MODEL = "gemini-3.1-flash-lite"
 VISION_PROMPT_VERSION = 1
 PDF_RENDER_SCALE = 2.0
@@ -348,7 +350,7 @@ def _create_gemini_runtime() -> tuple[Any, Any]:
         raise RuntimeError(
             "GEMINI_API_KEY is missing. Add it to the project .env file and restart."
         )
-    return genai.Client(api_key=api_key.strip()), types
+    return create_gemini_client(genai, api_key.strip(), types), types
 
 
 def _deserialize_analysis(data: object) -> VisionPageAnalysis:

@@ -150,6 +150,9 @@ class _FakeClient:
         self.live_api = _FakeLiveApi(transcripts, fail_first_connection)
         self.aio = SimpleNamespace(live=self.live_api, aclose=self.aclose)
 
+    def close(self) -> None:
+        return None
+
     async def aclose(self) -> None:
         return None
 

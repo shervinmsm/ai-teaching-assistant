@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
@@ -36,6 +37,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSlider,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -63,6 +65,12 @@ from knowledge.indexer import DocumentInfo, VisionIndexPlan
 from knowledge.manager import DocumentLibrary
 from knowledge.search import SearchMatch
 from knowledge.vision import VISION_MODEL
+from networking.gemini_proxy import (
+    ProxyConfigurationError,
+    Socks5ProxySettings,
+    load_socks5_settings,
+    save_socks5_settings,
+)
 
 DOCUMENTS_DIRECTORY = Path(__file__).resolve().parents[1] / "documents"
 
@@ -370,6 +378,38 @@ class MainWindow(QMainWindow):
         self.response_style_combo.setCurrentText(DEFAULT_RESPONSE_STYLE)
         self.response_style_combo.setObjectName("responseStyleCombo")
 
+        proxy_settings = load_socks5_settings()
+        self.socks5_proxy_checkbox = QCheckBox(
+            "Route Gemini API traffic through a SOCKS5 proxy"
+        )
+        self.socks5_proxy_checkbox.setObjectName("socks5ProxyEnabledCheckbox")
+        self.socks5_proxy_checkbox.setChecked(proxy_settings.enabled)
+        self.socks5_proxy_host_input = QLineEdit(proxy_settings.host)
+        self.socks5_proxy_host_input.setObjectName("socks5ProxyHostInput")
+        self.socks5_proxy_host_input.setPlaceholderText("Proxy host or IP address")
+        self.socks5_proxy_port_input = QSpinBox()
+        self.socks5_proxy_port_input.setObjectName("socks5ProxyPortInput")
+        self.socks5_proxy_port_input.setRange(1, 65_535)
+        self.socks5_proxy_port_input.setValue(proxy_settings.port)
+        self.socks5_proxy_username_input = QLineEdit(proxy_settings.username)
+        self.socks5_proxy_username_input.setObjectName("socks5ProxyUsernameInput")
+        self.socks5_proxy_username_input.setPlaceholderText("Optional")
+        self.socks5_proxy_password_input = QLineEdit()
+        self.socks5_proxy_password_input.setObjectName("socks5ProxyPasswordInput")
+        self.socks5_proxy_password_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.socks5_proxy_password_input.setPlaceholderText(
+            "Stored securely; leave blank to keep"
+        )
+        self.socks5_proxy_status_label = QLabel(
+            "SOCKS5 proxy is enabled." if proxy_settings.enabled
+            else "SOCKS5 proxy is disabled; Gemini API traffic connects directly."
+        )
+        self.socks5_proxy_status_label.setObjectName("socks5ProxyStatusLabel")
+        self.socks5_proxy_status_label.setWordWrap(True)
+        self.save_proxy_settings_button = QPushButton("Save proxy settings")
+        self.save_proxy_settings_button.setObjectName("saveProxySettingsButton")
+        self.save_proxy_settings_button.clicked.connect(self._save_proxy_settings)
+
         self._build_layout()
         self.input_device_combo.currentIndexChanged.connect(
             self._input_device_selected
@@ -565,6 +605,13 @@ class MainWindow(QMainWindow):
         settings_form.setSpacing(10)
         settings_form.addRow("Language", self.language_combo)
         settings_form.addRow("Response style", self.response_style_combo)
+        settings_form.addRow("", self.socks5_proxy_checkbox)
+        settings_form.addRow("SOCKS5 host", self.socks5_proxy_host_input)
+        settings_form.addRow("SOCKS5 port", self.socks5_proxy_port_input)
+        settings_form.addRow("Proxy username", self.socks5_proxy_username_input)
+        settings_form.addRow("Proxy password", self.socks5_proxy_password_input)
+        settings_form.addRow("", self.save_proxy_settings_button)
+        settings_form.addRow("", self.socks5_proxy_status_label)
 
         transcription_group = QGroupBox("Live lecture transcript")
         transcription_layout = QVBoxLayout(transcription_group)
@@ -989,6 +1036,35 @@ class MainWindow(QMainWindow):
 
     def _question_silence_timeout_changed(self, seconds: float) -> None:
         self.wake_word_service.set_silence_timeout(seconds)
+
+    def _save_proxy_settings(self) -> None:
+        settings = Socks5ProxySettings(
+            enabled=self.socks5_proxy_checkbox.isChecked(),
+            host=self.socks5_proxy_host_input.text().strip(),
+            port=self.socks5_proxy_port_input.value(),
+            username=self.socks5_proxy_username_input.text().strip(),
+        )
+        try:
+            save_socks5_settings(
+                settings,
+                self.socks5_proxy_password_input.text(),
+            )
+        except ProxyConfigurationError as error:
+            self.socks5_proxy_status_label.setText(str(error))
+            self.socks5_proxy_status_label.setStyleSheet("color: #b42318;")
+            return
+
+        self.socks5_proxy_password_input.clear()
+        self.socks5_proxy_status_label.setStyleSheet("color: #027a48;")
+        if settings.enabled:
+            self.socks5_proxy_status_label.setText(
+                "SOCKS5 settings saved. Restart ClassroomAI to route all existing "
+                "Gemini connections through this proxy."
+            )
+        else:
+            self.socks5_proxy_status_label.setText(
+                "SOCKS5 proxy disabled. Restart ClassroomAI to apply the change."
+            )
 
     def _retry_wake_word_capture(self) -> None:
         if (

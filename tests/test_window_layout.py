@@ -104,6 +104,19 @@ class MainWindowLayoutTests(unittest.TestCase):
         finally:
             window.close()
 
+    def test_socks5_proxy_settings_are_available_and_credentials_are_masked(self) -> None:
+        window = self._create_window()
+        try:
+            self.assertFalse(window.socks5_proxy_checkbox.isChecked())
+            self.assertEqual(window.socks5_proxy_port_input.value(), 1080)
+            self.assertEqual(
+                window.socks5_proxy_password_input.echoMode(),
+                window.socks5_proxy_password_input.EchoMode.Password,
+            )
+            self.assertIn("proxy", window.socks5_proxy_status_label.text().lower())
+        finally:
+            window.close()
+
     def test_manual_activation_prepares_existing_question_input(self) -> None:
         window = self._create_window()
         try:

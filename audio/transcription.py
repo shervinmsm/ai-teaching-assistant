@@ -22,6 +22,12 @@ import numpy as np
 from PySide6.QtCore import QObject, QTimer, Signal
 from scipy.signal import resample_poly
 
+from networking.gemini_proxy import (
+    ProxyConfigurationError,
+    create_gemini_client,
+    gemini_live_connect,
+)
+
 GEMINI_MODEL = "gemini-transcribe-live-1"
 GEMINI_API_VERSION = "v1beta"
 GEMINI_SAMPLE_RATE = 16_000
@@ -109,10 +115,15 @@ def _create_gemini_runtime() -> _GeminiRuntime:
             "GEMINI_API_KEY is missing. Add it to the project .env file and restart."
         )
 
-    client = genai.Client(
-        api_key=api_key.strip(),
-        http_options=types.HttpOptions(api_version=GEMINI_API_VERSION),
-    )
+    try:
+        client = create_gemini_client(
+            genai,
+            api_key.strip(),
+            types,
+            api_version=GEMINI_API_VERSION,
+        )
+    except ProxyConfigurationError:
+        raise
     return _GeminiRuntime(client=client, types=types)
 
 
@@ -501,7 +512,8 @@ class TranscriptionService(QObject):
             ),
         )
         try:
-            async with runtime.client.aio.live.connect(
+            async with gemini_live_connect(
+                runtime.client,
                 model=GEMINI_MODEL,
                 config=config,
             ) as session:
@@ -584,6 +596,7 @@ class TranscriptionService(QObject):
                         receiver.cancel()
                     await asyncio.gather(receiver, return_exceptions=True)
         finally:
+            await asyncio.to_thread(runtime.client.close)
             await runtime.client.aio.aclose()
 
     def _run(self) -> None:
@@ -706,6 +719,7 @@ class TranscriptionService(QObject):
                 session_task.cancel()
                 await asyncio.gather(session_task, return_exceptions=True)
             if runtime is not None:
+                await asyncio.to_thread(runtime.client.close)
                 await runtime.client.aio.aclose()
 
     async def _run_live_session(
@@ -726,7 +740,8 @@ class TranscriptionService(QObject):
             "Processing",
             "Opening Gemini Live transcription session.",
         )
-        async with runtime.client.aio.live.connect(
+        async with gemini_live_connect(
+            runtime.client,
             model=GEMINI_MODEL,
             config=config,
         ) as session:
@@ -973,6 +988,8 @@ class TranscriptionService(QObject):
     @classmethod
     def _describe_api_error(cls, error: Exception) -> str:
         code = cls._error_code(error).upper()
+        if isinstance(error, ProxyConfigurationError):
+            return str(error)
         if isinstance(error, _MissingApiKeyError):
             return "GEMINI_API_KEY is missing. Add it to the project .env file."
         if isinstance(error, _MissingGeminiDependenciesError):

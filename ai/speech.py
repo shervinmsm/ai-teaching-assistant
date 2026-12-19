@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
+from collections.abc import Awaitable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-import base64
 from datetime import date
 import os
 from pathlib import Path
 from threading import Lock
-from typing import Any, Callable
+from typing import Any, Callable, cast
 
 import numpy as np
 from PySide6.QtCore import QObject, Signal
 
 from config import GEMINI_TTS_MODEL
+from networking.gemini_proxy import ProxyConfigurationError, create_gemini_client
 
 TTS_REQUEST_TIMEOUT_MS = 90_000
 TTS_MAX_TEXT_CHARACTERS = 6_000
@@ -50,13 +53,15 @@ def _create_speech_runtime() -> _SpeechRuntime:
             "GEMINI_API_KEY is missing. Add it to the project .env file and restart."
         )
     try:
-        client = genai.Client(
-            api_key=api_key.strip(),
-            http_options=types.HttpOptions(
-                api_version="v1beta",
-                timeout=TTS_REQUEST_TIMEOUT_MS,
-            ),
+        client = create_gemini_client(
+            genai,
+            api_key.strip(),
+            types,
+            api_version="v1beta",
+            timeout_ms=TTS_REQUEST_TIMEOUT_MS,
         )
+    except ProxyConfigurationError as error:
+        raise SpeechGenerationError(str(error)) from error
     except Exception as error:
         raise SpeechGenerationError(_explain_speech_error(error)) from error
     return _SpeechRuntime(client=client)
@@ -234,6 +239,14 @@ class GeminiSpeechService(QObject):
             close = getattr(runtime.client, "close", None)
             if callable(close):
                 close()
+            async_client = getattr(runtime.client, "aio", None)
+            aclose = getattr(async_client, "aclose", None)
+            if callable(aclose):
+
+                async def close_async_client() -> None:
+                    await cast(Awaitable[None], aclose())
+
+                asyncio.run(close_async_client())
 
     def _emit_audio(self, raw_audio: bytes, generation: int) -> None:
         if not self._is_current(generation):

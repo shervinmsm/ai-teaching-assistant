@@ -12,6 +12,7 @@ from config import (
     GEMINI_ASSISTANT_MODEL,
 )
 from ai.instructions import ASSISTANT_SYSTEM_INSTRUCTION
+from networking.gemini_proxy import ProxyConfigurationError, create_gemini_client
 
 ASSISTANT_REQUEST_TIMEOUT_MS = 45_000
 
@@ -43,13 +44,16 @@ def _create_gemini_runtime() -> _GeminiRuntime:
         raise GeminiAssistantError(
             "GEMINI_API_KEY is missing. Add it to the project .env file and restart."
         )
-    return _GeminiRuntime(
-        client=genai.Client(
-            api_key=api_key.strip(),
-            http_options=types.HttpOptions(timeout=ASSISTANT_REQUEST_TIMEOUT_MS),
-        ),
-        types=types,
-    )
+    try:
+        client = create_gemini_client(
+            genai,
+            api_key.strip(),
+            types,
+            timeout_ms=ASSISTANT_REQUEST_TIMEOUT_MS,
+        )
+    except ProxyConfigurationError as error:
+        raise GeminiAssistantError(str(error)) from error
+    return _GeminiRuntime(client=client, types=types)
 
 
 class GeminiAssistant:
