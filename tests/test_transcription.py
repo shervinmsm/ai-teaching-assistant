@@ -58,6 +58,8 @@ class _FakeLiveSession:
         self.audio_chunks: list[_FakeAudioBlob] = []
         self.responses: asyncio.Queue[object] = asyncio.Queue()
         self.closed = False
+        self.active_contexts = 0
+        self.max_active_contexts = 0
 
     async def send_realtime_input(
         self,
@@ -95,6 +97,13 @@ class _FakeLiveConnection:
         self.session = session
 
     async def __aenter__(self) -> _FakeLiveSession:
+        self.session.active_contexts += 1
+        self.session.max_active_contexts = max(
+            self.session.max_active_contexts,
+            self.session.active_contexts,
+        )
+        if self.session.active_contexts > 1:
+            raise AssertionError("A Live session was used concurrently.")
         return self.session
 
     async def __aexit__(
@@ -104,6 +113,7 @@ class _FakeLiveConnection:
         traceback: object,
     ) -> None:
         del exception_type, exception, traceback
+        self.session.active_contexts -= 1
         self.session.closed = True
 
 
@@ -149,12 +159,14 @@ class _FakeClient:
     ) -> None:
         self.live_api = _FakeLiveApi(transcripts, fail_first_connection)
         self.aio = SimpleNamespace(live=self.live_api, aclose=self.aclose)
+        self.close_count = 0
+        self.aclose_count = 0
 
     def close(self) -> None:
-        return None
+        self.close_count += 1
 
     async def aclose(self) -> None:
-        return None
+        self.aclose_count += 1
 
 
 class TranscriptBufferTests(unittest.TestCase):
@@ -249,29 +261,112 @@ class TranscriptionServiceTests(unittest.TestCase):
         self,
         transcripts: tuple[str, ...],
         fail_first_connection: bool = False,
+        factory_calls: list[None] | None = None,
     ) -> tuple[Callable[[], _GeminiRuntime], _FakeClient]:
         client = _FakeClient(transcripts, fail_first_connection)
         runtime = _GeminiRuntime(
             client=client,
             types=types,
         )
-        return lambda: runtime, client
 
-    def test_vad_question_uses_existing_gemini_live_transcription_runtime(self) -> None:
+        def create_runtime() -> _GeminiRuntime:
+            if factory_calls is not None:
+                factory_calls.append(None)
+            return runtime
+
+        return create_runtime, client
+
+    def test_question_runtime_reuse_opens_distinct_live_sessions(self) -> None:
         source = _FakeAudioSource()
+        factory_calls: list[None] = []
         client_factory, client = self._create_client_factory(
-            ("What is the main idea?",)
+            ("What is the main idea?", "What is the second idea?"),
+            factory_calls=factory_calls,
         )
         service = TranscriptionService(source, client_factory=client_factory)
         try:
+            first_question = service._transcribe_question_sync(
+                np.ones(GEMINI_SAMPLE_RATE, dtype=np.float32) * 0.1,
+                GEMINI_SAMPLE_RATE,
+            )
+            second_question = service._transcribe_question_sync(
+                np.ones(GEMINI_SAMPLE_RATE, dtype=np.float32) * 0.1,
+                GEMINI_SAMPLE_RATE,
+            )
+
+            self.assertEqual(first_question, "What is the main idea?")
+            self.assertEqual(second_question, "What is the second idea?")
+            self.assertEqual(len(factory_calls), 1)
+            self.assertEqual(len(client.live_api.sessions), 2)
+            self.assertIsNot(
+                client.live_api.sessions[0],
+                client.live_api.sessions[1],
+            )
+            self.assertTrue(client.live_api.sessions[0].audio_chunks)
+            self.assertTrue(client.live_api.sessions[1].audio_chunks)
+            self.assertEqual(
+                client.live_api.sessions[0].max_active_contexts,
+                1,
+            )
+            self.assertEqual(
+                client.live_api.sessions[1].max_active_contexts,
+                1,
+            )
+        finally:
+            service.shutdown()
+
+    def test_question_runtime_is_closed_on_service_shutdown(self) -> None:
+        source = _FakeAudioSource()
+        client_factory, client = self._create_client_factory(
+            ("A reusable question.",)
+        )
+        service = TranscriptionService(source, client_factory=client_factory)
+        service._transcribe_question_sync(
+            np.ones(GEMINI_SAMPLE_RATE, dtype=np.float32) * 0.1,
+            GEMINI_SAMPLE_RATE,
+        )
+
+        service.shutdown()
+
+        self.assertTrue(
+            self._wait_until(
+                lambda: client.close_count == 1 and client.aclose_count == 1
+            )
+        )
+        self.assertIsNone(service._question_runtime)
+
+    def test_question_runtime_initialization_failure_recovers(self) -> None:
+        source = _FakeAudioSource()
+        factory_calls = 0
+        client = _FakeClient(("Recovered question.",))
+        runtime = _GeminiRuntime(client=client, types=types)
+
+        def create_runtime() -> _GeminiRuntime:
+            nonlocal factory_calls
+            factory_calls += 1
+            if factory_calls == 1:
+                raise RuntimeError("temporary initialization failure")
+            return runtime
+
+        service = TranscriptionService(source, client_factory=create_runtime)
+        try:
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "temporary initialization failure",
+            ):
+                service._transcribe_question_sync(
+                    np.ones(GEMINI_SAMPLE_RATE, dtype=np.float32) * 0.1,
+                    GEMINI_SAMPLE_RATE,
+                )
+
             question = service._transcribe_question_sync(
                 np.ones(GEMINI_SAMPLE_RATE, dtype=np.float32) * 0.1,
                 GEMINI_SAMPLE_RATE,
             )
 
-            self.assertEqual(question, "What is the main idea?")
+            self.assertEqual(question, "Recovered question.")
+            self.assertEqual(factory_calls, 2)
             self.assertEqual(len(client.live_api.sessions), 1)
-            self.assertTrue(client.live_api.sessions[0].audio_chunks)
         finally:
             service.shutdown()
 

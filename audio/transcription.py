@@ -304,6 +304,7 @@ class TranscriptionService(QObject):
         self._question_generation = 0
         self._question_lock = Lock()
         self._question_future: Future[str] | None = None
+        self._question_runtime: _GeminiRuntime | None = None
 
     def prepare(self) -> None:
         """Load the Gemini client asynchronously before opening the microphone."""
@@ -430,7 +431,8 @@ class TranscriptionService(QObject):
             self._capture_active = False
         self._shutdown.set()
         self.cancel_question_transcription()
-        self._question_executor.shutdown(wait=False, cancel_futures=True)
+        self._question_executor.submit(self._close_question_runtime_sync)
+        self._question_executor.shutdown(wait=False)
         self._wake_loop(cancel_session=True)
         self._dispatch_timer.stop()
         if self._thread.is_alive():
@@ -533,21 +535,31 @@ class TranscriptionService(QObject):
         request_started = monotonic()
         try:
             return asyncio.run(
-                self._transcribe_question_async(samples, sample_rate)
+                self._transcribe_question_async(
+                    samples,
+                    sample_rate,
+                    request_started,
+                )
             )
         finally:
             if self._diagnostics is not None:
+                duration_ms = (monotonic() - request_started) * 1_000
                 self._diagnostics.record_gemini_request(
-                    (monotonic() - request_started) * 1_000,
+                    duration_ms,
                     operation="transcription",
+                )
+                self._diagnostics.record(
+                    "gemini_question_request_ms",
+                    duration_ms,
                 )
 
     async def _transcribe_question_async(
         self,
         samples: np.ndarray,
         sample_rate: int,
+        request_started: float,
     ) -> str:
-        runtime = await asyncio.to_thread(self._client_factory)
+        runtime = await self._get_question_runtime()
         config = runtime.types.LiveConnectConfig(
             response_modalities=["TEXT"],
             input_audio_transcription=runtime.types.AudioTranscriptionConfig(
@@ -555,92 +567,151 @@ class TranscriptionService(QObject):
                 mode="VERBATIM",
             ),
         )
-        try:
-            async with gemini_live_connect(
-                runtime.client,
-                model=GEMINI_MODEL,
-                config=config,
-            ) as session:
-                responses: asyncio.Queue[str | None] = asyncio.Queue()
+        connect_started = monotonic()
+        async with gemini_live_connect(
+            runtime.client,
+            model=GEMINI_MODEL,
+            config=config,
+        ) as session:
+            if self._diagnostics is not None:
+                self._diagnostics.record(
+                    "gemini_question_session_connect_ms",
+                    (monotonic() - connect_started) * 1_000,
+                )
+            responses: asyncio.Queue[str | None] = asyncio.Queue()
 
-                async def receive_question_text() -> None:
-                    async for response in session.receive():
-                        content = getattr(response, "server_content", None)
-                        transcription = (
-                            getattr(content, "input_transcription", None)
-                            if content is not None
-                            else None
-                        )
-                        text = str(getattr(transcription, "text", "") or "").strip()
-                        if text:
-                            await responses.put(text)
-                    await responses.put(None)
-
-                receiver = asyncio.create_task(receive_question_text())
-                audio = self._resample_to_gemini_rate(samples, sample_rate)
-                try:
-                    for start in range(0, audio.size, QUESTION_BATCH_FRAMES):
-                        frames = audio[start : start + QUESTION_BATCH_FRAMES]
-                        await session.send_realtime_input(
-                            audio=runtime.types.Blob(
-                                data=self._to_pcm16(frames),
-                                mime_type=f"audio/pcm;rate={GEMINI_SAMPLE_RATE}",
-                            )
-                        )
-                    await session.send_realtime_input(audio_stream_end=True)
-                    self._record_audio_sent(audio.size)
-
-                    transcript = TranscriptBuffer(max_age=timedelta(minutes=1))
-                    received_any = False
-                    deadline = asyncio.get_running_loop().time() + (
-                        QUESTION_TRANSCRIPTION_TIMEOUT_SECONDS
+            async def receive_question_text() -> None:
+                first_result_recorded = False
+                async for response in session.receive():
+                    content = getattr(response, "server_content", None)
+                    transcription = (
+                        getattr(content, "input_transcription", None)
+                        if content is not None
+                        else None
                     )
-                    while asyncio.get_running_loop().time() < deadline:
-                        timeout = 1.5 if received_any else 8.0
-                        try:
-                            text = await asyncio.wait_for(
-                                responses.get(),
-                                timeout=min(
-                                    timeout,
-                                    max(
-                                        0.01,
-                                        deadline - asyncio.get_running_loop().time(),
-                                    ),
+                    text = str(getattr(transcription, "text", "") or "").strip()
+                    if text:
+                        if (
+                            not first_result_recorded
+                            and self._diagnostics is not None
+                        ):
+                            first_result_recorded = True
+                            self._diagnostics.record(
+                                "gemini_question_first_result_ms",
+                                (monotonic() - request_started) * 1_000,
+                            )
+                        await responses.put(text)
+                await responses.put(None)
+
+            receiver = asyncio.create_task(receive_question_text())
+            resample_started = monotonic()
+            audio = self._resample_to_gemini_rate(samples, sample_rate)
+            if self._diagnostics is not None:
+                self._diagnostics.record(
+                    "gemini_question_resample_ms",
+                    (monotonic() - resample_started) * 1_000,
+                )
+            try:
+                submission_started = monotonic()
+                for start in range(0, audio.size, QUESTION_BATCH_FRAMES):
+                    frames = audio[start : start + QUESTION_BATCH_FRAMES]
+                    await session.send_realtime_input(
+                        audio=runtime.types.Blob(
+                            data=self._to_pcm16(frames),
+                            mime_type=f"audio/pcm;rate={GEMINI_SAMPLE_RATE}",
+                        )
+                    )
+                await session.send_realtime_input(audio_stream_end=True)
+                if self._diagnostics is not None:
+                    self._diagnostics.record(
+                        "gemini_question_audio_submit_ms",
+                        (monotonic() - submission_started) * 1_000,
+                    )
+                self._record_audio_sent(audio.size)
+
+                transcript = TranscriptBuffer(max_age=timedelta(minutes=1))
+                received_any = False
+                deadline = asyncio.get_running_loop().time() + (
+                    QUESTION_TRANSCRIPTION_TIMEOUT_SECONDS
+                )
+                while asyncio.get_running_loop().time() < deadline:
+                    timeout = 1.5 if received_any else 8.0
+                    try:
+                        text = await asyncio.wait_for(
+                            responses.get(),
+                            timeout=min(
+                                timeout,
+                                max(
+                                    0.01,
+                                    deadline - asyncio.get_running_loop().time(),
                                 ),
-                            )
-                        except asyncio.TimeoutError:
-                            if received_any:
-                                break
-                            if receiver.done():
-                                break
-                            continue
-                        if text is None:
+                            ),
+                        )
+                    except asyncio.TimeoutError:
+                        if received_any:
                             break
-                        received_any = True
-                        transcript.add(
-                            TranscriptSegment(
-                                timestamp=datetime.now(timezone.utc),
-                                language=detect_transcript_language(text),
-                                text=text,
-                            )
+                        if receiver.done():
+                            break
+                        continue
+                    if text is None:
+                        break
+                    received_any = True
+                    transcript.add(
+                        TranscriptSegment(
+                            timestamp=datetime.now(timezone.utc),
+                            language=detect_transcript_language(text),
+                            text=text,
                         )
-                    if not receiver.done():
-                        receiver.cancel()
-                    await asyncio.gather(receiver, return_exceptions=True)
-                    result = " ".join(
-                        segment.text for segment in transcript.recent()
-                    ).strip()
-                    if not result:
-                        raise _NoQuestionSpeechError(
-                            "No clear speech was recognized. Please try again."
-                        )
-                    return result
-                finally:
-                    if not receiver.done():
-                        receiver.cancel()
-                    await asyncio.gather(receiver, return_exceptions=True)
-        finally:
+                    )
+                if not receiver.done():
+                    receiver.cancel()
+                await asyncio.gather(receiver, return_exceptions=True)
+                result = " ".join(
+                    segment.text for segment in transcript.recent()
+                ).strip()
+                if not result:
+                    raise _NoQuestionSpeechError(
+                        "No clear speech was recognized. Please try again."
+                    )
+                return result
+            finally:
+                if not receiver.done():
+                    receiver.cancel()
+                await asyncio.gather(receiver, return_exceptions=True)
+
+    async def _get_question_runtime(self) -> _GeminiRuntime:
+        if self._question_runtime is not None:
+            return self._question_runtime
+        started = monotonic()
+        runtime = await asyncio.to_thread(self._client_factory)
+        if self._diagnostics is not None:
+            self._diagnostics.record(
+                "gemini_question_runtime_init_ms",
+                (monotonic() - started) * 1_000,
+            )
+        self._question_runtime = runtime
+        return runtime
+
+    def _close_question_runtime_sync(self) -> None:
+        runtime = self._question_runtime
+        self._question_runtime = None
+        if runtime is None:
+            return
+        try:
+            asyncio.run(self._close_question_runtime(runtime))
+        except Exception as error:
+            self.error_occurred.emit(
+                f"Could not close Gemini question transcription runtime: "
+                f"{type(error).__name__}: {error}"
+            )
+
+    async def _close_question_runtime(
+        self,
+        runtime: _GeminiRuntime,
+    ) -> None:
+        try:
             await asyncio.to_thread(runtime.client.close)
+        finally:
             await runtime.client.aio.aclose()
 
     def _run(self) -> None:
