@@ -13,6 +13,7 @@ ClassroomAI follows a modular architecture adhering to separation of concerns. T
 
 ### 2. Local Wake-Word Detection & VAD (`audio/wake_word.py`)
 - **`WakeWordService`**: Runs a background worker thread processing audio chunks from the shared capture subscriber queue.
+- The GUI enables local wake-word detection by default after a microphone is discovered. Users can still disable it from the Local wake word section.
 - **`LocalWakeWordDetector`**: Uses Vosk offline speech recognition to detect the exact wake phrase `"Gemini, speak."` with built-in cooldown suppression.
 - **`QuestionVoiceActivityDetector`**: Once activated, monitors RMS levels and speech timing to capture a bounded user question until sustained silence (configurable timeout, default 1.2s) or max duration is reached.
 

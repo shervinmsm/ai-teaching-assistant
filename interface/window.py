@@ -325,6 +325,7 @@ class MainWindow(QMainWindow):
             "Enable voice interaction (local wake phrase)"
         )
         self.wake_word_enabled_checkbox.setObjectName("wakeWordEnabledCheckbox")
+        self.wake_word_enabled_checkbox.setChecked(True)
         self.wake_word_enabled_checkbox.setToolTip(
             "Listens locally for “Gemini, speak”, captures a spoken question, "
             "and generates a spoken answer. Wake detection does not send audio "
@@ -334,7 +335,7 @@ class MainWindow(QMainWindow):
             self._set_wake_word_enabled
         )
         self.wake_word_status_label = QLabel(
-            "Off. Enable local wake-word detection and wait for “Listening locally”."
+            "On. Waiting for a microphone and “Listening locally”."
         )
         self.wake_word_status_label.setObjectName("wakeWordStatusLabel")
         self.wake_word_status_label.setWordWrap(True)
@@ -1019,6 +1020,17 @@ class MainWindow(QMainWindow):
             and not self._playback_active
         ):
             self.audio_manager.start_capture()
+        elif (
+            self.wake_word_enabled_checkbox.isChecked()
+            and input_index is not None
+            and not self._wake_word_enabled
+        ):
+            self._set_wake_word_enabled(True)
+        elif (
+            self.wake_word_enabled_checkbox.isChecked()
+            and input_index is None
+        ):
+            self.wake_word_enabled_checkbox.setChecked(False)
 
     @staticmethod
     def _preferred_device(
@@ -1174,6 +1186,8 @@ class MainWindow(QMainWindow):
 
     def _set_wake_word_enabled(self, enabled: bool) -> None:
         if enabled:
+            if self._wake_word_enabled:
+                return
             if self.input_device_combo.currentData() is None:
                 self.wake_word_enabled_checkbox.setChecked(False)
                 self._show_audio_error(
