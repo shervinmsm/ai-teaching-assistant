@@ -101,6 +101,109 @@ class AssistantContextTests(unittest.TestCase):
         self.assertIn("No recent transcript is available.", context.prompt)
         self.assertIn("No relevant PDF passages were found", context.prompt)
 
+    def test_summarizes_old_history_and_keeps_recent_messages_intact(self) -> None:
+        history = tuple(
+            ConversationMessage(
+                "user" if index % 2 == 0 else "assistant",
+                f"Old turn {index} explains a unique fact.",
+            )
+            for index in range(8)
+        ) + (
+            ConversationMessage("user", "What is the latest question?"),
+            ConversationMessage("assistant", "The latest answer stays intact."),
+        )
+        context = build_assistant_context(
+            "Follow up",
+            (),
+            (),
+            history,
+            "English",
+            "Concise",
+            max_transcript_segments=5,
+            max_transcript_characters=500,
+            max_pdf_passages=3,
+            max_passage_characters=500,
+            max_conversation_messages=10,
+            max_history_characters=400,
+            max_recent_history_messages=2,
+        )
+
+        self.assertIn("Earlier conversation summary:", context.prompt)
+        self.assertIn("User: What is the latest question?", context.prompt)
+        self.assertIn(
+            "Assistant: The latest answer stays intact.",
+            context.prompt,
+        )
+        self.assertLess(context.history_characters, 400)
+        self.assertLess(context.estimated_input_tokens, context.estimated_input_tokens_before)
+
+    def test_history_summary_omits_content_already_in_pdf_context(self) -> None:
+        match = _make_match(
+            name="biology.pdf",
+            page_number=8,
+            heading="Cellular Energy",
+            text="Cells convert nutrients into usable energy for the cell.",
+        )
+        context = build_assistant_context(
+            "How is energy used?",
+            (),
+            (match,),
+            (
+                ConversationMessage(
+                    "assistant",
+                    "Cells convert nutrients into usable energy for the cell.",
+                ),
+            ),
+            "English",
+            "Concise",
+            max_transcript_segments=5,
+            max_transcript_characters=500,
+            max_pdf_passages=1,
+            max_passage_characters=500,
+            max_conversation_messages=1,
+            max_history_characters=400,
+            max_recent_history_messages=0,
+        )
+
+        self.assertEqual(context.history_characters, 0)
+
+    def test_near_duplicate_pdf_passages_preserve_citation_references(self) -> None:
+        first = _make_match(
+            name="first.pdf",
+            page_number=3,
+            heading="Energy",
+            text="Cells convert nutrients into usable energy for the cell.",
+        )
+        second = _make_match(
+            name="second.pdf",
+            page_number=9,
+            heading="Energy",
+            text="Cells convert nutrients into usable energy for cells.",
+        )
+        context = build_assistant_context(
+            "How is energy used?",
+            (),
+            (first, second),
+            (),
+            "English",
+            "Concise",
+            max_transcript_segments=5,
+            max_transcript_characters=500,
+            max_pdf_passages=2,
+            max_passage_characters=500,
+            max_conversation_messages=2,
+        )
+
+        self.assertEqual(len(context.references), 2)
+        self.assertIn("[S2] second.pdf · Page 9 · Energy", context.prompt)
+        self.assertIn("Near-duplicate of [S1]", context.prompt)
+        answer, used = _resolve_citations(
+            "The second source says this [S2].",
+            context.references,
+        )
+        self.assertEqual(answer, "The second source says this [1].")
+        self.assertEqual(used[0].citation, "second.pdf · Page 9 · Energy")
+
 
 class GeminiAssistantTests(unittest.TestCase):
     def test_loads_api_key_from_project_env_without_exposing_it(self) -> None:

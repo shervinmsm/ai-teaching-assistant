@@ -20,11 +20,13 @@ from ai.gemini import GeminiAssistant, GeminiAssistantError
 from audio.transcription import TranscriptSegment
 from config import (
     ASSISTANT_MAX_CONVERSATION_TURNS,
+    ASSISTANT_MAX_HISTORY_CHARACTERS,
     ASSISTANT_MAX_PASSAGE_CHARACTERS,
     ASSISTANT_MAX_PDF_PASSAGES,
     ASSISTANT_MAX_QUESTION_CHARACTERS,
     ASSISTANT_MAX_TRANSCRIPT_CHARACTERS,
     ASSISTANT_MAX_TRANSCRIPT_SEGMENTS,
+    ASSISTANT_MAX_RECENT_HISTORY_MESSAGES,
     DEFAULT_LANGUAGE,
     DEFAULT_RESPONSE_STYLE,
 )
@@ -224,7 +226,17 @@ class AssistantService(QObject):
             max_pdf_passages=ASSISTANT_MAX_PDF_PASSAGES,
             max_passage_characters=ASSISTANT_MAX_PASSAGE_CHARACTERS,
             max_conversation_messages=ASSISTANT_MAX_CONVERSATION_TURNS * 2,
+            max_history_characters=ASSISTANT_MAX_HISTORY_CHARACTERS,
+            max_recent_history_messages=ASSISTANT_MAX_RECENT_HISTORY_MESSAGES,
         )
+        if self._diagnostics is not None:
+            self._diagnostics.record_assistant_context(
+                estimated_input_tokens_before=context.estimated_input_tokens_before,
+                estimated_input_tokens=context.estimated_input_tokens,
+                history_characters=context.history_characters,
+                pdf_context_characters=context.pdf_context_characters,
+                prompt_characters=context.prompt_characters,
+            )
         request_started = monotonic()
         answer_parts: list[str] = []
         chunk_count = 0

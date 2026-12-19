@@ -133,6 +133,45 @@ class PerformanceDiagnosticsTests(unittest.TestCase):
             finally:
                 diagnostics.close()
 
+    def test_records_aggregate_assistant_context_metrics(self) -> None:
+        with TemporaryDirectory() as temporary:
+            diagnostics = PerformanceDiagnostics(
+                Path(temporary) / "performance.log",
+                enabled=True,
+            )
+            try:
+                diagnostics.record_assistant_context(
+                    estimated_input_tokens_before=800,
+                    estimated_input_tokens=400,
+                    history_characters=350,
+                    pdf_context_characters=900,
+                    prompt_characters=1_600,
+                )
+
+                snapshot = diagnostics.snapshot()
+                self.assertEqual(
+                    snapshot["values"]["gemini_assistant_estimated_input_tokens_before"],
+                    800.0,
+                )
+                self.assertEqual(
+                    snapshot["values"]["gemini_assistant_estimated_input_tokens"],
+                    400.0,
+                )
+                self.assertEqual(
+                    snapshot["values"]["gemini_assistant_history_characters"],
+                    350.0,
+                )
+                self.assertEqual(
+                    snapshot["values"]["gemini_assistant_pdf_characters"],
+                    900.0,
+                )
+                self.assertEqual(
+                    snapshot["values"]["gemini_assistant_prompt_characters"],
+                    1_600.0,
+                )
+            finally:
+                diagnostics.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -202,6 +202,36 @@ class PerformanceDiagnostics:
             float(character_count),
         )
 
+    def record_assistant_context(
+        self,
+        *,
+        estimated_input_tokens_before: int,
+        estimated_input_tokens: int,
+        history_characters: int,
+        pdf_context_characters: int,
+        prompt_characters: int,
+    ) -> None:
+        self.record(
+            "gemini_assistant_estimated_input_tokens_before",
+            float(estimated_input_tokens_before),
+        )
+        self.record(
+            "gemini_assistant_estimated_input_tokens",
+            float(estimated_input_tokens),
+        )
+        self.record(
+            "gemini_assistant_history_characters",
+            float(history_characters),
+        )
+        self.record(
+            "gemini_assistant_pdf_characters",
+            float(pdf_context_characters),
+        )
+        self.record(
+            "gemini_assistant_prompt_characters",
+            float(prompt_characters),
+        )
+
     def record_document_search(self, duration_ms: float) -> None:
         self.record("document_search_ms", duration_ms)
 
