@@ -206,6 +206,9 @@ class PerformanceDiagnosticsTests(unittest.TestCase):
                     history_characters=350,
                     pdf_context_characters=900,
                     prompt_characters=1_600,
+                    retrieved_passage_count=5,
+                    retained_passage_count=5,
+                    passage_character_limit=1_200,
                 )
 
                 snapshot = diagnostics.snapshot()
@@ -228,6 +231,18 @@ class PerformanceDiagnosticsTests(unittest.TestCase):
                 self.assertEqual(
                     snapshot["values"]["gemini_assistant_prompt_characters"],
                     1_600.0,
+                )
+                self.assertEqual(
+                    snapshot["values"]["gemini_assistant_passage_character_limit"],
+                    1_200.0,
+                )
+                self.assertEqual(
+                    snapshot["values"]["gemini_assistant_retrieved_passages"],
+                    5.0,
+                )
+                self.assertEqual(
+                    snapshot["values"]["gemini_assistant_retained_passages"],
+                    5.0,
                 )
             finally:
                 diagnostics.close()

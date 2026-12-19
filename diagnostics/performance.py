@@ -240,6 +240,9 @@ class PerformanceDiagnostics:
         history_characters: int,
         pdf_context_characters: int,
         prompt_characters: int,
+        retrieved_passage_count: int,
+        retained_passage_count: int,
+        passage_character_limit: int,
     ) -> None:
         self.record(
             "gemini_assistant_estimated_input_tokens_before",
@@ -260,6 +263,18 @@ class PerformanceDiagnostics:
         self.record(
             "gemini_assistant_prompt_characters",
             float(prompt_characters),
+        )
+        self.record(
+            "gemini_assistant_passage_character_limit",
+            float(passage_character_limit),
+        )
+        self.record(
+            "gemini_assistant_retrieved_passages",
+            float(retrieved_passage_count),
+        )
+        self.record(
+            "gemini_assistant_retained_passages",
+            float(retained_passage_count),
         )
 
     def record_document_search(self, duration_ms: float) -> None:

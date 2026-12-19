@@ -206,6 +206,81 @@ class AssistantContextTests(unittest.TestCase):
         self.assertEqual(answer, "The second source says this [1].")
         self.assertEqual(used[0].citation, "second.pdf · Page 9 · Energy")
 
+    def test_passage_limits_preserve_metadata_and_citation_resolution(self) -> None:
+        for passage_limit in (1_200, 1_600):
+            with self.subTest(passage_limit=passage_limit):
+                match = _make_match(
+                    name="biology.pdf",
+                    page_number=8,
+                    heading="Cellular Energy",
+                    text="Cellular energy is produced by cells. " * 60,
+                )
+                context = build_assistant_context(
+                    "How is energy produced?",
+                    (),
+                    (match,),
+                    (),
+                    "English",
+                    "Concise",
+                    max_transcript_segments=5,
+                    max_transcript_characters=500,
+                    max_pdf_passages=5,
+                    max_passage_characters=passage_limit,
+                    max_conversation_messages=2,
+                )
+
+                self.assertEqual(context.retrieved_passage_count, 1)
+                self.assertEqual(context.retained_passage_count, 1)
+                self.assertEqual(context.passage_character_limit, passage_limit)
+                self.assertLessEqual(
+                    len(context.references[0].excerpt),
+                    passage_limit + 1,
+                )
+                self.assertIn(
+                    "[S1] biology.pdf · Page 8 · Cellular Energy",
+                    context.prompt,
+                )
+                answer, used = _resolve_citations(
+                    "Cells produce usable energy [S1].",
+                    context.references,
+                )
+                self.assertEqual(answer, "Cells produce usable energy [1].")
+                self.assertEqual(
+                    used[0].citation,
+                    "biology.pdf · Page 8 · Cellular Energy",
+                )
+
+    def test_exact_duplicate_passages_are_not_retained(self) -> None:
+        first = _make_match(
+            name="biology.pdf",
+            page_number=8,
+            heading="Cellular Energy",
+            text="Cells produce usable energy.",
+        )
+        duplicate = _make_match(
+            name="biology.pdf",
+            page_number=8,
+            heading="Cellular Energy",
+            text="A duplicate page excerpt.",
+        )
+        context = build_assistant_context(
+            "How is energy produced?",
+            (),
+            (first, duplicate),
+            (),
+            "English",
+            "Concise",
+            max_transcript_segments=5,
+            max_transcript_characters=500,
+            max_pdf_passages=5,
+            max_passage_characters=1_200,
+            max_conversation_messages=2,
+        )
+
+        self.assertEqual(context.retrieved_passage_count, 2)
+        self.assertEqual(context.retained_passage_count, 1)
+        self.assertEqual(len(context.references), 1)
+
 
 class GeminiAssistantTests(unittest.TestCase):
     def test_loads_api_key_from_project_env_without_exposing_it(self) -> None:

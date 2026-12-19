@@ -236,6 +236,9 @@ class AssistantService(QObject):
                 history_characters=context.history_characters,
                 pdf_context_characters=context.pdf_context_characters,
                 prompt_characters=context.prompt_characters,
+                retrieved_passage_count=context.retrieved_passage_count,
+                retained_passage_count=context.retained_passage_count,
+                passage_character_limit=context.passage_character_limit,
             )
         request_started = monotonic()
         answer_parts: list[str] = []

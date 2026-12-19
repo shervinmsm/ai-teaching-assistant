@@ -40,6 +40,9 @@ class AssistantContext:
     history_characters: int
     pdf_context_characters: int
     prompt_characters: int
+    retrieved_passage_count: int
+    retained_passage_count: int
+    passage_character_limit: int
 
 
 def build_assistant_context(
@@ -63,6 +66,7 @@ def build_assistant_context(
         max_transcript_segments,
         max_transcript_characters,
     )
+    matches = tuple(matches)
     references = _make_references(matches, max_pdf_passages, max_passage_characters)
     pdf_text = _format_references(references)
     history_messages = tuple(history)
@@ -106,6 +110,9 @@ CURRENT QUESTION:
         history_characters=len(history_text),
         pdf_context_characters=len(pdf_text),
         prompt_characters=prompt_characters,
+        retrieved_passage_count=len(matches),
+        retained_passage_count=len(references),
+        passage_character_limit=max_passage_characters,
     )
 
 
