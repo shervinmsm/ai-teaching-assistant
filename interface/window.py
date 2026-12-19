@@ -220,15 +220,18 @@ class MainWindow(QMainWindow):
             "transcriptionLanguageLabel"
         )
         self.transcription_view = QPlainTextEdit()
-        self.transcription_view.setObjectName("transcriptionView")
+        self.transcription_view.setObjectName("conversationView")
         self.transcription_view.setReadOnly(True)
         self.transcription_view.setPlaceholderText(
-            "Recognized lecture speech will appear here."
+            "Lecture transcript, questions, and Gemini responses will appear here."
         )
-        self.transcription_view.setMinimumHeight(160)
+        self.transcription_view.setMinimumHeight(300)
         self.transcription_view.document().setMaximumBlockCount(2_000)
-        self.clear_transcript_button = QPushButton("Clear transcript")
-        self.clear_transcript_button.clicked.connect(self._clear_transcript)
+        self.clear_transcript_button = QPushButton("Clear conversation")
+        self.clear_transcript_button.setObjectName("clearConversationButton")
+        self.clear_transcript_button.clicked.connect(
+            self._clear_conversation
+        )
         self.performance_diagnostics_checkbox = QCheckBox(
             "Enable detailed diagnostics"
         )
@@ -295,14 +298,7 @@ class MainWindow(QMainWindow):
         self.document_passage_view.setMinimumHeight(105)
         self.assistant_status_label = QLabel("Ready")
         self.assistant_status_label.setObjectName("assistantStatusLabel")
-        self.assistant_conversation_view = QPlainTextEdit()
-        self.assistant_conversation_view.setObjectName("assistantConversationView")
-        self.assistant_conversation_view.setReadOnly(True)
-        self.assistant_conversation_view.setPlaceholderText(
-            "Ask about the lecture or course materials to begin a conversation."
-        )
-        self.assistant_conversation_view.setMinimumHeight(180)
-        self.assistant_conversation_view.document().setMaximumBlockCount(1_000)
+        self.assistant_conversation_view = self.transcription_view
         self.assistant_question_input = QPlainTextEdit()
         self.assistant_question_input.setObjectName("assistantQuestionInput")
         self.assistant_question_input.setPlaceholderText(
@@ -317,10 +313,7 @@ class MainWindow(QMainWindow):
         self.assistant_send_button.setObjectName("assistantSendButton")
         self.assistant_send_button.setEnabled(False)
         self.assistant_send_button.clicked.connect(self._send_assistant_question)
-        self.assistant_clear_button = QPushButton("Clear conversation")
-        self.assistant_clear_button.clicked.connect(
-            self._clear_assistant_conversation
-        )
+        self.assistant_clear_button = self.clear_transcript_button
         self.wake_word_enabled_checkbox = QCheckBox(
             "Enable voice interaction (local wake phrase)"
         )
@@ -697,6 +690,7 @@ class MainWindow(QMainWindow):
         header_layout.addWidget(self.status_label)
 
         audio_group = QGroupBox("Microphone and speaker")
+        audio_group.setObjectName("audioSettingsGroup")
         audio_form = QFormLayout(audio_group)
         audio_form.setSpacing(10)
         audio_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
@@ -718,6 +712,7 @@ class MainWindow(QMainWindow):
         audio_form.addRow("", self.device_error_label)
 
         settings_group = QGroupBox("Assistant preferences")
+        settings_group.setObjectName("assistantPreferencesSettingsGroup")
         settings_form = QFormLayout(settings_group)
         settings_form.setSpacing(10)
         settings_form.addRow("Language", self.language_combo)
@@ -730,21 +725,8 @@ class MainWindow(QMainWindow):
         settings_form.addRow("", self.save_proxy_settings_button)
         settings_form.addRow("", self.socks5_proxy_status_label)
 
-        transcription_group = QGroupBox("Live lecture transcript")
-        transcription_layout = QVBoxLayout(transcription_group)
-        transcription_layout.setSpacing(10)
-        transcription_header = QHBoxLayout()
-        transcription_header.setSpacing(12)
-        transcription_header.addWidget(self.transcription_status_label)
-        transcription_header.addWidget(self.transcription_language_label)
-        transcription_header.addStretch()
-        transcription_header.addWidget(self.clear_transcript_button)
-        transcription_layout.addLayout(transcription_header)
-        transcription_layout.addWidget(self.transcription_detail_label)
-        transcription_layout.addWidget(self.transcription_usage_label)
-        transcription_layout.addWidget(self.transcription_view)
-
         performance_group = QGroupBox("Performance diagnostics")
+        performance_group.setObjectName("performanceSettingsGroup")
         performance_layout = QVBoxLayout(performance_group)
         performance_layout.addWidget(self.performance_diagnostics_checkbox)
         performance_grid = QGridLayout()
@@ -773,6 +755,7 @@ class MainWindow(QMainWindow):
         performance_layout.addWidget(self.performance_log_path_label)
 
         documents_group = QGroupBox("Course documents and lecture matches")
+        documents_group.setObjectName("documentSettingsGroup")
         documents_layout = QVBoxLayout(documents_group)
         documents_layout.setSpacing(8)
         documents_layout.addWidget(self.document_status_label)
@@ -787,21 +770,8 @@ class MainWindow(QMainWindow):
         documents_layout.addWidget(self.document_matches_list)
         documents_layout.addWidget(self.document_passage_view)
 
-        assistant_group = QGroupBox("Gemini lecture assistant")
-        assistant_layout = QVBoxLayout(assistant_group)
-        assistant_layout.setSpacing(8)
-        assistant_header = QHBoxLayout()
-        assistant_header.addWidget(self.assistant_status_label)
-        assistant_header.addStretch()
-        assistant_header.addWidget(self.assistant_clear_button)
-        assistant_layout.addLayout(assistant_header)
-        assistant_layout.addWidget(self.assistant_conversation_view)
-        assistant_actions = QHBoxLayout()
-        assistant_actions.addWidget(self.assistant_question_input, 1)
-        assistant_actions.addWidget(self.assistant_send_button)
-        assistant_layout.addLayout(assistant_actions)
-
         wake_word_group = QGroupBox("Local wake word")
+        wake_word_group.setObjectName("wakeWordSettingsGroup")
         wake_word_layout = QVBoxLayout(wake_word_group)
         wake_word_layout.setSpacing(8)
         wake_word_layout.addWidget(self.wake_word_enabled_checkbox)
@@ -834,6 +804,35 @@ class MainWindow(QMainWindow):
         wake_word_note.setStyleSheet("color: #475467; font-size: 9pt;")
         wake_word_layout.addWidget(wake_word_note)
 
+        conversation_group = QGroupBox("Lecture and Gemini conversation")
+        conversation_group.setObjectName("conversationGroup")
+        conversation_layout = QVBoxLayout(conversation_group)
+        conversation_layout.setSpacing(8)
+        conversation_header = QHBoxLayout()
+        conversation_header.addWidget(self.transcription_status_label)
+        conversation_header.addWidget(self.transcription_language_label)
+        conversation_header.addWidget(self.assistant_status_label)
+        conversation_header.addStretch()
+        conversation_header.addWidget(self.clear_transcript_button)
+        conversation_layout.addLayout(conversation_header)
+        conversation_layout.addWidget(self.transcription_detail_label)
+        conversation_layout.addWidget(self.transcription_usage_label)
+        conversation_layout.addWidget(self.transcription_view, 1)
+        conversation_actions = QHBoxLayout()
+        conversation_actions.addWidget(self.assistant_question_input, 1)
+        conversation_actions.addWidget(self.assistant_send_button)
+        conversation_layout.addLayout(conversation_actions)
+
+        settings_container = QGroupBox("Settings")
+        settings_container.setObjectName("settingsContainer")
+        settings_layout = QVBoxLayout(settings_container)
+        settings_layout.setSpacing(10)
+        settings_layout.addWidget(audio_group)
+        settings_layout.addWidget(wake_word_group)
+        settings_layout.addWidget(documents_group)
+        settings_layout.addWidget(settings_group)
+        settings_layout.addWidget(performance_group)
+
         phase_note = QLabel(
             "Microphone audio is streamed to Google's Gemini Live API for "
             "transcription. When you ask Gemini a question, recent transcript "
@@ -850,54 +849,18 @@ class MainWindow(QMainWindow):
         root_layout.addWidget(subtitle)
         root_layout.addWidget(
             self._make_collapsible_section(
-                "Microphone and speaker",
-                audio_group,
-                "audio",
-                expanded=True,
-            )
-        )
-        root_layout.addWidget(
-            self._make_collapsible_section(
-                "Live lecture transcript",
-                transcription_group,
-                "transcription",
+                "Lecture and Gemini conversation",
+                conversation_group,
+                "conversation",
                 expanded=True,
             ),
             1,
         )
         root_layout.addWidget(
             self._make_collapsible_section(
-                "Local wake word",
-                wake_word_group,
-                "wakeWord",
-            )
-        )
-        root_layout.addWidget(
-            self._make_collapsible_section(
-                "Gemini lecture assistant",
-                assistant_group,
-                "assistant",
-            )
-        )
-        root_layout.addWidget(
-            self._make_collapsible_section(
-                "Course documents and lecture matches",
-                documents_group,
-                "documents",
-            )
-        )
-        root_layout.addWidget(
-            self._make_collapsible_section(
-                "Assistant preferences",
-                settings_group,
+                "Settings",
+                settings_container,
                 "settings",
-            )
-        )
-        root_layout.addWidget(
-            self._make_collapsible_section(
-                "Performance diagnostics",
-                performance_group,
-                "performance",
             )
         )
         root_layout.addWidget(phase_note)
@@ -1706,7 +1669,8 @@ class MainWindow(QMainWindow):
         )
         cursor.setBlockFormat(block_format)
         cursor.insertText(
-            f"\u2066[{timestamp}] {segment.language}:\u2069 {segment.text}"
+            f"\u2066Lecture: [{timestamp}] {segment.language}:\u2069 "
+            f"{segment.text}"
         )
         self.transcription_view.setTextCursor(cursor)
         self.document_search_timer.start()
@@ -2128,14 +2092,23 @@ class MainWindow(QMainWindow):
             else Qt.LayoutDirection.LeftToRight
         )
         cursor.setBlockFormat(block_format)
-        cursor.insertText(f"{speaker}: {message.strip()}")
+        label = {
+            "You": "Question",
+            "You (voice)": "Question",
+            "ClassroomAI": "Gemini",
+        }.get(speaker, speaker)
+        cursor.insertText(f"{label}: {message.strip()}")
         self.assistant_conversation_view.setTextCursor(cursor)
 
-    def _clear_assistant_conversation(self) -> None:
+    def _clear_conversation(self) -> None:
+        self.transcription_service.clear_transcript()
         self.assistant_service.clear_conversation()
 
+    def _clear_assistant_conversation(self) -> None:
+        self._clear_conversation()
+
     def _clear_transcript(self) -> None:
-        self.transcription_service.clear_transcript()
+        self._clear_conversation()
 
     def _transcription_failed(self, message: str) -> None:
         self._pending_transcription_start = False

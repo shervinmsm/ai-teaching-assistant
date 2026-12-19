@@ -85,42 +85,30 @@ class MainWindowLayoutTests(unittest.TestCase):
     def test_major_sections_are_collapsible(self) -> None:
         window = self._create_window()
         try:
-            audio_toggle = window.findChild(QToolButton, "audioToggle")
-            transcript_toggle = window.findChild(
+            conversation_toggle = window.findChild(
                 QToolButton,
-                "transcriptionToggle",
+                "conversationToggle",
             )
             settings_toggle = window.findChild(QToolButton, "settingsToggle")
             settings_content = window.findChild(QGroupBox, "settingsContent")
-            assert audio_toggle is not None
-            assert transcript_toggle is not None
+            assert conversation_toggle is not None
             assert settings_toggle is not None
             assert settings_content is not None
 
-            self.assertTrue(audio_toggle.isChecked())
-            self.assertTrue(transcript_toggle.isChecked())
+            self.assertTrue(conversation_toggle.isChecked())
             self.assertFalse(settings_toggle.isChecked())
             self.assertTrue(settings_content.isHidden())
 
             for object_name in (
-                "performance",
-                "documents",
-                "assistant",
-                "wakeWord",
-                "settings",
+                "audioSettingsGroup",
+                "wakeWordSettingsGroup",
+                "documentSettingsGroup",
+                "assistantPreferencesSettingsGroup",
+                "performanceSettingsGroup",
             ):
-                collapsed_toggle = window.findChild(
-                    QToolButton,
-                    f"{object_name}Toggle",
-                )
-                collapsed_content = window.findChild(
-                    QGroupBox,
-                    f"{object_name}Content",
-                )
-                assert collapsed_toggle is not None
-                assert collapsed_content is not None
-                self.assertFalse(collapsed_toggle.isChecked())
-                self.assertTrue(collapsed_content.isHidden())
+                settings_group = window.findChild(QGroupBox, object_name)
+                assert settings_group is not None
+                self.assertFalse(settings_group.isVisible())
 
             settings_toggle.setChecked(True)
             self.application.processEvents()
@@ -140,7 +128,7 @@ class MainWindowLayoutTests(unittest.TestCase):
         finally:
             window.close()
 
-    def test_primary_sections_appear_before_lower_priority_sections(self) -> None:
+    def test_conversation_appears_before_collapsed_settings(self) -> None:
         window = self._create_window()
         try:
             content_surface = window.findChild(QWidget, "contentSurface")
@@ -148,13 +136,8 @@ class MainWindowLayoutTests(unittest.TestCase):
             content_layout = content_surface.layout()
             assert content_layout is not None
             section_names = (
-                "audioSection",
-                "transcriptionSection",
-                "wakeWordSection",
-                "assistantSection",
-                "documentsSection",
+                "conversationSection",
                 "settingsSection",
-                "performanceSection",
             )
             section_indices: list[int] = []
             for section_name in section_names:
@@ -486,13 +469,26 @@ class MainWindowLayoutTests(unittest.TestCase):
     def test_assistant_panel_sends_questions_and_displays_verified_references(self) -> None:
         window = self._create_window()
         try:
+            window._transcription_segment_ready(
+                TranscriptSegment(
+                    datetime.now(timezone.utc),
+                    "English",
+                    "Lecture context.",
+                )
+            )
             window.assistant_question_input.setPlainText("Explain cellular energy.")
             with patch.object(window.assistant_service, "ask", return_value=True) as ask:
                 window._send_assistant_question()
 
             ask.assert_called_once()
             self.assertEqual(ask.call_args.args[0], "Explain cellular energy.")
-            self.assertIn("You: Explain cellular energy.", window.assistant_conversation_view.toPlainText())
+            conversation = window.assistant_conversation_view.toPlainText()
+            self.assertIn("Question: Explain cellular energy.", conversation)
+            self.assertEqual(conversation.count("Question: Explain cellular energy."), 1)
+            self.assertLess(
+                conversation.index("Lecture:"),
+                conversation.index("Question:"),
+            )
 
             window._assistant_answer_ready(
                 AssistantReply(
@@ -510,8 +506,12 @@ class MainWindowLayoutTests(unittest.TestCase):
                 )
             )
             conversation = window.assistant_conversation_view.toPlainText()
-            self.assertIn("Cells use nutrients to produce usable energy [1].", conversation)
+            self.assertIn("Gemini: Cells use nutrients to produce usable energy [1].", conversation)
             self.assertIn("biology.pdf · Page 8 · Cellular Energy", conversation)
+            self.assertLess(
+                conversation.index("Question:"),
+                conversation.index("Gemini:"),
+            )
 
             window._clear_assistant_conversation()
             self.assertEqual(window.assistant_conversation_view.toPlainText(), "")
