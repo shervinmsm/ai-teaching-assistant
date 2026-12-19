@@ -97,8 +97,10 @@ class MainWindowLayoutTests(unittest.TestCase):
             self.assertIn("does not save audio", window.listen_button.toolTip())
             self.assertIn("$0.0064", window.transcription_usage_label.toolTip())
             self.assertTrue(window.wake_word_enabled_checkbox.isEnabled())
+            self.assertFalse(window.wake_word_enabled_checkbox.isChecked())
             self.assertTrue(window.manual_activation_button.isEnabled())
             self.assertIn("local Vosk", window.wake_word_enabled_checkbox.toolTip())
+            self.assertIn("Off", window.wake_word_status_label.text())
         finally:
             window.close()
 

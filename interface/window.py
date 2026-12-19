@@ -260,7 +260,9 @@ class MainWindow(QMainWindow):
         self.wake_word_enabled_checkbox.toggled.connect(
             self._set_wake_word_enabled
         )
-        self.wake_word_status_label = QLabel("Stopped")
+        self.wake_word_status_label = QLabel(
+            "Off. Enable local wake-word detection and wait for “Listening locally”."
+        )
         self.wake_word_status_label.setObjectName("wakeWordStatusLabel")
         self.wake_word_status_label.setWordWrap(True)
         self.wake_word_activation_label = QLabel("Assistant not activated")
@@ -514,8 +516,10 @@ class MainWindow(QMainWindow):
         activation_row.addWidget(self.manual_activation_button)
         wake_word_layout.addLayout(activation_row)
         wake_word_note = QLabel(
-            "“Gemini, speak” is detected locally. If live transcription is also "
-            "running, its separate audio stream continues to Gemini."
+            "Live transcription hearing “Gemini, speak” does not activate the "
+            "assistant. Enable this local detector and wait for “Listening locally”. "
+            "If live transcription is also running, its separate audio stream "
+            "continues to Gemini."
         )
         wake_word_note.setWordWrap(True)
         wake_word_note.setStyleSheet("color: #475467; font-size: 9pt;")
@@ -835,6 +839,9 @@ class MainWindow(QMainWindow):
             self._wake_audio_subscription = None
         if not self._listening_requested:
             self.audio_manager.stop_capture()
+        self._wake_word_status_changed(
+            "Off. Enable local wake-word detection and wait for “Listening locally”."
+        )
         self._update_status()
 
     def _retry_wake_word_capture(self) -> None:
