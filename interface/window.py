@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSlider,
     QSpinBox,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -614,6 +615,55 @@ class MainWindow(QMainWindow):
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
 
+    @staticmethod
+    def _make_collapsible_section(
+        title: str,
+        content: QWidget,
+        object_name: str,
+        *,
+        expanded: bool = False,
+    ) -> QWidget:
+        section = QWidget()
+        section.setObjectName(f"{object_name}Section")
+        section_layout = QVBoxLayout(section)
+        section_layout.setContentsMargins(0, 0, 0, 0)
+        section_layout.setSpacing(4)
+
+        toggle = QToolButton()
+        toggle.setObjectName(f"{object_name}Toggle")
+        toggle.setText(title)
+        toggle.setCheckable(True)
+        toggle.setChecked(expanded)
+        toggle.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+        )
+        toggle.setStyleSheet(
+            "QToolButton { text-align: left; color: #101828; "
+            "font-size: 11pt; font-weight: 600; background: #ffffff; "
+            "border: 1px solid #d0d5dd; border-radius: 8px; "
+            "padding: 10px 12px; }"
+            "QToolButton:hover { background: #eff6ff; border-color: #175cd3; }"
+        )
+
+        if isinstance(content, QGroupBox):
+            content.setTitle("")
+        content.setObjectName(f"{object_name}Content")
+        content.setVisible(expanded)
+
+        def set_expanded(checked: bool) -> None:
+            toggle.setArrowType(
+                Qt.ArrowType.DownArrow
+                if checked
+                else Qt.ArrowType.RightArrow
+            )
+            content.setVisible(checked)
+
+        toggle.toggled.connect(set_expanded)
+        set_expanded(expanded)
+        section_layout.addWidget(toggle)
+        section_layout.addWidget(content)
+        return section
+
     def _build_layout(self) -> None:
         central_widget = QWidget()
         central_widget.setObjectName("mainContainer")
@@ -797,13 +847,58 @@ class MainWindow(QMainWindow):
 
         root_layout.addLayout(header_layout)
         root_layout.addWidget(subtitle)
-        root_layout.addWidget(audio_group)
-        root_layout.addWidget(transcription_group, 1)
-        root_layout.addWidget(performance_group)
-        root_layout.addWidget(documents_group)
-        root_layout.addWidget(assistant_group)
-        root_layout.addWidget(wake_word_group)
-        root_layout.addWidget(settings_group)
+        root_layout.addWidget(
+            self._make_collapsible_section(
+                "Microphone and speaker",
+                audio_group,
+                "audio",
+                expanded=True,
+            )
+        )
+        root_layout.addWidget(
+            self._make_collapsible_section(
+                "Live lecture transcript",
+                transcription_group,
+                "transcription",
+                expanded=True,
+            ),
+            1,
+        )
+        root_layout.addWidget(
+            self._make_collapsible_section(
+                "Performance diagnostics",
+                performance_group,
+                "performance",
+            )
+        )
+        root_layout.addWidget(
+            self._make_collapsible_section(
+                "Course documents and lecture matches",
+                documents_group,
+                "documents",
+            )
+        )
+        root_layout.addWidget(
+            self._make_collapsible_section(
+                "Gemini lecture assistant",
+                assistant_group,
+                "assistant",
+            )
+        )
+        root_layout.addWidget(
+            self._make_collapsible_section(
+                "Local wake word",
+                wake_word_group,
+                "wakeWord",
+            )
+        )
+        root_layout.addWidget(
+            self._make_collapsible_section(
+                "Assistant preferences",
+                settings_group,
+                "settings",
+            )
+        )
         root_layout.addWidget(phase_note)
         root_layout.addStretch()
 

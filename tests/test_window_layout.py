@@ -13,7 +13,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPalette
-from PySide6.QtWidgets import QApplication, QScrollArea
+from PySide6.QtWidgets import QApplication, QGroupBox, QScrollArea, QToolButton
 
 from ai.assistant import AssistantReply
 from ai.context import AssistantReference
@@ -73,6 +73,64 @@ class MainWindowLayoutTests(unittest.TestCase):
                 central_widget.rect().bottom(),
             )
             self.assertGreater(scroll_area.verticalScrollBar().maximum(), 0)
+        finally:
+            window.close()
+
+    def test_major_sections_are_collapsible(self) -> None:
+        window = self._create_window()
+        try:
+            audio_toggle = window.findChild(QToolButton, "audioToggle")
+            transcript_toggle = window.findChild(
+                QToolButton,
+                "transcriptionToggle",
+            )
+            settings_toggle = window.findChild(QToolButton, "settingsToggle")
+            settings_content = window.findChild(QGroupBox, "settingsContent")
+            assert audio_toggle is not None
+            assert transcript_toggle is not None
+            assert settings_toggle is not None
+            assert settings_content is not None
+
+            self.assertTrue(audio_toggle.isChecked())
+            self.assertTrue(transcript_toggle.isChecked())
+            self.assertFalse(settings_toggle.isChecked())
+            self.assertTrue(settings_content.isHidden())
+
+            for object_name in (
+                "performance",
+                "documents",
+                "assistant",
+                "wakeWord",
+                "settings",
+            ):
+                collapsed_toggle = window.findChild(
+                    QToolButton,
+                    f"{object_name}Toggle",
+                )
+                collapsed_content = window.findChild(
+                    QGroupBox,
+                    f"{object_name}Content",
+                )
+                assert collapsed_toggle is not None
+                assert collapsed_content is not None
+                self.assertFalse(collapsed_toggle.isChecked())
+                self.assertTrue(collapsed_content.isHidden())
+
+            settings_toggle.setChecked(True)
+            self.application.processEvents()
+            self.assertFalse(settings_content.isHidden())
+            self.assertEqual(
+                settings_toggle.arrowType(),
+                Qt.ArrowType.DownArrow,
+            )
+
+            settings_toggle.setChecked(False)
+            self.application.processEvents()
+            self.assertTrue(settings_content.isHidden())
+            self.assertEqual(
+                settings_toggle.arrowType(),
+                Qt.ArrowType.RightArrow,
+            )
         finally:
             window.close()
 

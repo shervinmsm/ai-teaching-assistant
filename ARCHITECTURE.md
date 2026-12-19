@@ -40,4 +40,5 @@ ClassroomAI follows a modular architecture adhering to separation of concerns. T
 
 ### 9. GUI & Turn Interruption (`interface/window.py`)
 - **`MainWindow`**: PySide6 user interface incorporating capture controls, document library status, live transcription view, assistant Q&A chat, wake-word settings, audio device selectors, and voice interaction state badges.
+- **Collapsible sections**: `_make_collapsible_section` wraps major groups in expandable `QToolButton` sections. Audio setup and live transcript start expanded; diagnostics, documents, assistant, wake word, and preferences start collapsed.
 - **Turn Interruption Lifecycle**: Voice turns use incrementing turn IDs (`turn_id`) and generation counters. Starting a new turn, clicking stop, or saying the wake word during processing automatically cancels in-flight background futures and discards stale transcription, assistant, or TTS callbacks.
