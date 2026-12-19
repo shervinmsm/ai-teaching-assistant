@@ -6,12 +6,12 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from time import monotonic, sleep
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSettings, Qt
 from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import (
     QApplication,
@@ -28,6 +28,11 @@ from audio.wake_word import VoiceInteractionState
 from knowledge.indexer import DocumentChunk, VisionProgress
 from knowledge.search import SearchMatch
 from interface.window import MainWindow
+from interface.settings import (
+    PDF_CONTEXT_ENABLED_KEY,
+    load_pdf_context_enabled,
+    save_pdf_context_enabled,
+)
 
 
 class MainWindowLayoutTests(unittest.TestCase):
@@ -44,6 +49,10 @@ class MainWindowLayoutTests(unittest.TestCase):
         root = Path(temporary_directory.name)
         with (
             patch("interface.window.DOCUMENTS_DIRECTORY", root / "documents"),
+            patch(
+                "interface.window.load_pdf_context_enabled",
+                return_value=True,
+            ),
             patch(
                 "knowledge.indexer.default_cache_path",
                 return_value=root / "index.json",
@@ -598,6 +607,45 @@ class MainWindowLayoutTests(unittest.TestCase):
             )
         finally:
             window.close()
+
+    def test_pdf_context_setting_is_persisted_when_checkbox_changes(self) -> None:
+        window = self._create_window()
+        try:
+            with patch(
+                "interface.window.save_pdf_context_enabled"
+            ) as save_setting:
+                window.pdf_context_enabled_checkbox.setChecked(False)
+
+            save_setting.assert_called_once_with(False)
+            self.assertFalse(window.pdf_context_enabled_checkbox.isChecked())
+        finally:
+            window.close()
+
+    def test_pdf_context_setting_loads_and_saves_with_qsettings(self) -> None:
+        store = Mock()
+        store.value.return_value = False
+        store.status.return_value = QSettings.Status.NoError
+
+        class FakeQSettings:
+            Status = QSettings.Status
+
+            def __new__(cls, organization: str, application: str) -> Mock:
+                del cls, organization, application
+                return store
+
+        with patch("interface.settings.QSettings", FakeQSettings):
+            self.assertFalse(load_pdf_context_enabled())
+            save_pdf_context_enabled(False)
+
+        store.value.assert_called_once_with(
+            PDF_CONTEXT_ENABLED_KEY,
+            True,
+            type=bool,
+        )
+        store.setValue.assert_called_once_with(
+            PDF_CONTEXT_ENABLED_KEY,
+            False,
+        )
 
 
 if __name__ == "__main__":

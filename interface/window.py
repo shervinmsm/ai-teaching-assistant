@@ -64,6 +64,10 @@ from config import (
     RESPONSE_STYLES,
 )
 from diagnostics.performance import PerformanceDiagnostics
+from interface.settings import (
+    load_pdf_context_enabled,
+    save_pdf_context_enabled,
+)
 from knowledge.indexer import DocumentInfo, VisionIndexPlan, VisionProgress
 from knowledge.manager import DocumentLibrary
 from knowledge.search import SearchMatch
@@ -74,7 +78,6 @@ from networking.gemini_proxy import (
     load_socks5_settings,
     save_socks5_settings,
 )
-
 DOCUMENTS_DIRECTORY = Path(__file__).resolve().parents[1] / "documents"
 
 
@@ -324,11 +327,16 @@ class MainWindow(QMainWindow):
         self.pdf_context_enabled_checkbox.setObjectName(
             "pdfContextEnabledCheckbox"
         )
-        self.pdf_context_enabled_checkbox.setChecked(True)
+        self.pdf_context_enabled_checkbox.setChecked(
+            load_pdf_context_enabled()
+        )
         self.pdf_context_enabled_checkbox.setToolTip(
             "When enabled, relevant local PDF passages are retrieved and "
             "included in Gemini answers. Disable this to ask Gemini without "
             "PDF context."
+        )
+        self.pdf_context_enabled_checkbox.toggled.connect(
+            self._pdf_context_enabled_changed
         )
         self.wake_word_enabled_checkbox = QCheckBox(
             "Enable voice interaction (local wake phrase)"
@@ -1237,6 +1245,18 @@ class MainWindow(QMainWindow):
 
     def _question_silence_timeout_changed(self, seconds: float) -> None:
         self.wake_word_service.set_silence_timeout(seconds)
+
+    def _pdf_context_enabled_changed(self, enabled: bool) -> None:
+        try:
+            save_pdf_context_enabled(enabled)
+        except RuntimeError as error:
+            self.assistant_status_label.setText("PDF setting error")
+            self.assistant_status_label.setToolTip(str(error))
+            return
+        self.assistant_status_label.setToolTip(
+            "PDF context is enabled." if enabled
+            else "PDF context is disabled."
+        )
 
     def _save_proxy_settings(self) -> None:
         settings = Socks5ProxySettings(
