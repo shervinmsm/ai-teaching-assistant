@@ -367,6 +367,26 @@ class TranscriptionServiceTests(unittest.TestCase):
             GEMINI_SAMPLE_RATE * 2,
         )
 
+    def test_live_handshake_errors_report_http_status_and_retry_server_failures(self) -> None:
+        class HandshakeRejected(Exception):
+            def __init__(self, status_code: int) -> None:
+                self.response = SimpleNamespace(status_code=status_code)
+
+        forbidden = HandshakeRejected(403)
+        server_error = HandshakeRejected(503)
+
+        self.assertEqual(TranscriptionService._error_code(forbidden), "403")
+        self.assertIn(
+            "denied the Live API connection",
+            TranscriptionService._describe_api_error(forbidden),
+        )
+        self.assertIn(
+            "HTTP 503",
+            TranscriptionService._describe_api_error(server_error),
+        )
+        self.assertTrue(TranscriptionService._is_retryable(server_error))
+        self.assertFalse(TranscriptionService._is_retryable(forbidden))
+
     def test_quota_errors_retry_without_sending_queued_audio(self) -> None:
         source = _FakeAudioSource()
         client_factory, client = self._create_client_factory(

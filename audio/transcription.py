@@ -947,6 +947,9 @@ class TranscriptionService(QObject):
     @staticmethod
     def _error_code(error: Exception) -> str:
         code = getattr(error, "code", None) or getattr(error, "status_code", None)
+        if code is None:
+            response = getattr(error, "response", None)
+            code = getattr(response, "status_code", None)
         return str(code or "")
 
     @classmethod
@@ -979,21 +982,33 @@ class TranscriptionService(QObject):
             )
         if "429" in code or "RESOURCE_EXHAUSTED" in code or "RATE_LIMIT" in code:
             return "Gemini quota or rate limit reached. Check the API quota."
-        if "401" in code or "403" in code or "PERMISSION_DENIED" in code:
+        if "401" in code or "UNAUTHENTICATED" in code:
             return "Gemini rejected the API key. Check GEMINI_API_KEY in .env."
+        if "403" in code or "PERMISSION_DENIED" in code:
+            return (
+                "Gemini denied the Live API connection. Check that the key's "
+                "Google Cloud project has the Gemini API enabled and access to "
+                f"{GEMINI_MODEL}; do not share the API key."
+            )
         if "404" in code or "NOT_FOUND" in code:
             return (
-                f"Gemini model {GEMINI_MODEL} or Live API was not found for this key."
+                f"Gemini could not find {GEMINI_MODEL} on the Live API. "
+                "Check the selected Google project and API version."
             )
         if "400" in code or "INVALID_ARGUMENT" in code:
             return (
                 "Gemini rejected the Live transcription configuration (status 400). "
                 "Check model access and API version."
             )
+        if any(status in code for status in ("500", "502", "503", "504")):
+            return (
+                f"Gemini Live API is temporarily unavailable (HTTP {code}). "
+                "Retry the question."
+            )
         if _is_network_error(error):
             return "Gemini network connection failed. Check internet access and retry."
         if code:
-            return f"Gemini Live API error (status {code})."
+            return f"Gemini Live WebSocket connection was rejected (HTTP {code})."
         return f"Gemini Live API error ({type(error).__name__})."
 
     def _fail(self, message: str) -> None:
