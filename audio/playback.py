@@ -11,7 +11,7 @@ import numpy as np
 import sounddevice as sd
 from scipy.signal import resample_poly
 
-MAX_QUEUED_CHUNKS = 16
+MAX_QUEUED_CHUNKS = 40
 MAX_AUDIO_CHUNK_SECONDS = 10
 
 

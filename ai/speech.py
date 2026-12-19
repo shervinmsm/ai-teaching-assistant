@@ -1,0 +1,278 @@
+"""Gemini speech generation for voice interaction."""
+
+from __future__ import annotations
+
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
+import base64
+from datetime import date
+import os
+from pathlib import Path
+from threading import Lock
+from typing import Any, Callable
+
+import numpy as np
+from PySide6.QtCore import QObject, Signal
+
+from config import GEMINI_TTS_MODEL
+
+TTS_REQUEST_TIMEOUT_MS = 90_000
+TTS_MAX_TEXT_CHARACTERS = 6_000
+TTS_SAMPLE_RATE = 24_000
+TTS_STREAM_CHUNK_FRAMES = 24_000
+TTS_STYLE_TEMPLATE = "Speak naturally at {speed:.2f}x speed."
+
+
+class SpeechGenerationError(RuntimeError):
+    """Gemini could not generate a playable speech response."""
+
+
+@dataclass(frozen=True)
+class _SpeechRuntime:
+    client: Any
+
+
+def _create_speech_runtime() -> _SpeechRuntime:
+    try:
+        from dotenv import load_dotenv
+        from google import genai
+        from google.genai import types
+    except ImportError as error:
+        raise SpeechGenerationError(
+            "Gemini speech dependencies are missing. Install requirements.txt."
+        ) from error
+
+    env_file = Path(__file__).resolve().parents[1] / ".env"
+    load_dotenv(env_file, override=False)
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key or not api_key.strip():
+        raise SpeechGenerationError(
+            "GEMINI_API_KEY is missing. Add it to the project .env file and restart."
+        )
+    try:
+        client = genai.Client(
+            api_key=api_key.strip(),
+            http_options=types.HttpOptions(
+                api_version="v1beta",
+                timeout=TTS_REQUEST_TIMEOUT_MS,
+            ),
+        )
+    except Exception as error:
+        raise SpeechGenerationError(_explain_speech_error(error)) from error
+    return _SpeechRuntime(client=client)
+
+
+def _explain_speech_error(error: Exception) -> str:
+    searchable = f"{type(error).__name__} {error}".casefold()
+    if any(token in searchable for token in ("429", "quota", "rate limit", "resource_exhausted")):
+        return "Gemini speech quota or rate limit reached. Wait briefly, then try again."
+    if any(token in searchable for token in ("401", "403", "api key", "unauthenticated")):
+        return "Gemini speech authentication failed. Check GEMINI_API_KEY in .env."
+    if any(token in searchable for token in ("timeout", "connection", "network", "503", "502")):
+        return "Could not reach Gemini speech generation. Check your internet connection."
+    return f"Gemini speech generation failed ({type(error).__name__}): {error}"
+
+
+class GeminiSpeechService(QObject):
+    """Generate speech off the GUI thread and ignore stale results after interruption."""
+
+    status_changed = Signal(str)
+    audio_chunk_ready = Signal(object, int)
+    speech_completed = Signal()
+    usage_changed = Signal(str)
+    error_occurred = Signal(str)
+
+    def __init__(
+        self,
+        runtime_factory: Callable[[], _SpeechRuntime] = _create_speech_runtime,
+    ) -> None:
+        super().__init__()
+        self._runtime_factory = runtime_factory
+        self._executor = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="ClassroomAI-Speech",
+        )
+        self._lock = Lock()
+        self._generation = 0
+        self._closed = False
+
+    def speak(self, text: str, voice: str, speed: float) -> bool:
+        spoken_text = text.strip()
+        if not spoken_text:
+            self.error_occurred.emit("There is no answer to speak.")
+            return False
+        if len(spoken_text) > TTS_MAX_TEXT_CHARACTERS:
+            self.error_occurred.emit(
+                f"Spoken responses are limited to {TTS_MAX_TEXT_CHARACTERS:,} characters."
+            )
+            return False
+        if not 0.75 <= speed <= 1.5:
+            self.error_occurred.emit("Speaking speed must be between 0.75x and 1.5x.")
+            return False
+        with self._lock:
+            if self._closed:
+                self.error_occurred.emit("Gemini speech is shutting down.")
+                return False
+            self._generation += 1
+            generation = self._generation
+        self.status_changed.emit("Generating speech...")
+        try:
+            future = self._executor.submit(
+                self._generate,
+                spoken_text,
+                voice,
+                speed,
+                generation,
+            )
+        except RuntimeError as error:
+            self.error_occurred.emit(f"Could not start speech generation: {error}")
+            return False
+        future.add_done_callback(
+            lambda completed: self._complete(completed, generation)
+        )
+        return True
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._generation += 1
+        self.status_changed.emit("Speech generation cancelled.")
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._generation += 1
+        self._executor.shutdown(wait=False, cancel_futures=True)
+
+    def _generate(
+        self,
+        text: str,
+        voice: str,
+        speed: float,
+        generation: int = 0,
+    ) -> None:
+        runtime = self._runtime_factory()
+        try:
+            stream = runtime.client.interactions.create(
+                model=GEMINI_TTS_MODEL,
+                input=[
+                    {
+                        "type": "user_input",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": text,
+                                "annotations": [
+                                    {
+                                        "type": "speech_metadata",
+                                        "style": TTS_STYLE_TEMPLATE.format(speed=speed),
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ],
+                response_format={
+                    "type": "audio",
+                    "mime_type": "audio/l16",
+                    "sample_rate": TTS_SAMPLE_RATE,
+                },
+                generation_config={
+                    "speech_config": [{"voice": voice}],
+                },
+                stream=True,
+            )
+            pending_audio = bytearray()
+            emitted_audio = False
+            emitted_frames = 0
+            target_chunk_bytes = TTS_STREAM_CHUNK_FRAMES * 2
+            for event in stream:
+                if not self._is_current(generation):
+                    return
+                if getattr(event, "event_type", None) != "step.delta":
+                    continue
+                delta = getattr(event, "delta", None)
+                if getattr(delta, "type", None) != "audio":
+                    continue
+                encoded_audio = getattr(delta, "data", None)
+                if not isinstance(encoded_audio, (str, bytes)):
+                    continue
+                try:
+                    pending_audio.extend(
+                        base64.b64decode(encoded_audio, validate=True)
+                    )
+                except ValueError as error:
+                    raise SpeechGenerationError(
+                        "Gemini streamed speech in an invalid base64 format."
+                    ) from error
+                while len(pending_audio) >= target_chunk_bytes:
+                    raw_audio = bytes(pending_audio[:target_chunk_bytes])
+                    del pending_audio[:target_chunk_bytes]
+                    self._emit_audio(raw_audio, generation)
+                    emitted_frames += len(raw_audio) // 2
+                    emitted_audio = True
+            if not self._is_current(generation):
+                return
+            if len(pending_audio) >= 2:
+                usable_bytes = len(pending_audio) - (len(pending_audio) % 2)
+                raw_audio = bytes(pending_audio[:usable_bytes])
+                self._emit_audio(raw_audio, generation)
+                emitted_frames += len(raw_audio) // 2
+                emitted_audio = True
+            if not emitted_audio:
+                raise SpeechGenerationError(
+                    "Gemini speech generation returned no audio output."
+                )
+            self.usage_changed.emit(
+                self._estimate_cost(text, emitted_frames / TTS_SAMPLE_RATE)
+            )
+            self.speech_completed.emit()
+        except SpeechGenerationError:
+            raise
+        except Exception as error:
+            raise SpeechGenerationError(_explain_speech_error(error)) from error
+        finally:
+            close = getattr(runtime.client, "close", None)
+            if callable(close):
+                close()
+
+    def _emit_audio(self, raw_audio: bytes, generation: int) -> None:
+        if not self._is_current(generation):
+            return
+        samples = np.frombuffer(raw_audio, dtype="<i2").astype(np.float32) / 32768
+        self.audio_chunk_ready.emit(samples, TTS_SAMPLE_RATE)
+
+    def _is_current(self, generation: int) -> bool:
+        with self._lock:
+            return not self._closed and generation == self._generation
+
+    @staticmethod
+    def _estimate_cost(text: str, duration_seconds: float) -> str:
+        if date.today() < date(2027, 1, 1):
+            input_price_per_million = 0.50
+            output_price_per_million = 9.00
+        else:
+            input_price_per_million = 1.00
+            output_price_per_million = 18.00
+        estimated_input_tokens = (len(text) + 3) // 4
+        estimated_audio_tokens = duration_seconds * 25
+        estimated_cost = (
+            estimated_input_tokens * input_price_per_million
+            + estimated_audio_tokens * output_price_per_million
+        ) / 1_000_000
+        return (
+            f"TTS audio {duration_seconds:.1f}s · estimated "
+            f"${estimated_cost:.6f} paid-tier usage"
+        )
+
+    def _complete(self, future: Future[None], generation: int) -> None:
+        try:
+            future.result()
+            error_message = ""
+        except Exception as error:
+            error_message = str(error)
+
+        with self._lock:
+            if self._closed or generation != self._generation:
+                return
+        if error_message:
+            self.error_occurred.emit(error_message)

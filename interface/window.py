@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+from time import monotonic
 
+import numpy as np
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import (
     QColor,
@@ -18,6 +20,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFormLayout,
     QFrame,
     QFileDialog,
@@ -32,18 +35,27 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSlider,
     QVBoxLayout,
     QWidget,
 )
 
 from ai.assistant import AssistantReply, AssistantService
+from ai.speech import GeminiSpeechService
 from audio.devices import AudioDevice, AudioDevices
 from audio.manager import AudioManager
-from audio.transcription import TranscriptSegment, TranscriptionService
-from audio.wake_word import WakeWordService
+from audio.transcription import (
+    TranscriptSegment,
+    TranscriptionService,
+    detect_transcript_language,
+)
+from audio.wake_word import VoiceInteractionState, WakeWordService
 from config import (
+    DEFAULT_GEMINI_TTS_VOICE,
     DEFAULT_LANGUAGE,
+    DEFAULT_QUESTION_SILENCE_TIMEOUT_SECONDS,
     DEFAULT_RESPONSE_STYLE,
+    GEMINI_TTS_VOICES,
     LANGUAGES,
     RESPONSE_STYLES,
 )
@@ -125,6 +137,15 @@ class MainWindow(QMainWindow):
         self._transcription_error = False
         self._wake_word_enabled = False
         self._wake_audio_subscription = None
+        self._transcription_stream_active = False
+        self._voice_interaction_enabled = False
+        self._voice_turn_active = False
+        self._voice_speaking = False
+        self._speech_generation_finished = False
+        self._speech_playback_seen = False
+        self._voice_resume_transcription = False
+        self._speech_completion_deadline = 0.0
+        self._voice_state = VoiceInteractionState.IDLE
 
         self.input_device_combo = QComboBox()
         self.input_device_combo.setObjectName("inputDeviceCombo")
@@ -250,12 +271,13 @@ class MainWindow(QMainWindow):
             self._clear_assistant_conversation
         )
         self.wake_word_enabled_checkbox = QCheckBox(
-            "Enable local wake-word detection"
+            "Enable voice interaction (local wake phrase)"
         )
         self.wake_word_enabled_checkbox.setObjectName("wakeWordEnabledCheckbox")
         self.wake_word_enabled_checkbox.setToolTip(
-            "Uses the selected microphone and a local Vosk model. The detector "
-            "does not send audio to Gemini."
+            "Listens locally for “Gemini, speak”, captures a spoken question, "
+            "and generates a spoken answer. Wake detection does not send audio "
+            "to Gemini."
         )
         self.wake_word_enabled_checkbox.toggled.connect(
             self._set_wake_word_enabled
@@ -265,8 +287,58 @@ class MainWindow(QMainWindow):
         )
         self.wake_word_status_label.setObjectName("wakeWordStatusLabel")
         self.wake_word_status_label.setWordWrap(True)
+        self.voice_state_label = QLabel("IDLE · Voice interaction off")
+        self.voice_state_label.setObjectName("voiceInteractionStateLabel")
+        self.voice_state_label.setWordWrap(True)
+        self.question_silence_timeout_spinbox = QDoubleSpinBox()
+        self.question_silence_timeout_spinbox.setObjectName(
+            "questionSilenceTimeoutSpinBox"
+        )
+        self.question_silence_timeout_spinbox.setRange(0.4, 5.0)
+        self.question_silence_timeout_spinbox.setSingleStep(0.2)
+        self.question_silence_timeout_spinbox.setDecimals(1)
+        self.question_silence_timeout_spinbox.setSuffix(" s")
+        self.question_silence_timeout_spinbox.setValue(
+            DEFAULT_QUESTION_SILENCE_TIMEOUT_SECONDS
+        )
+        self.question_silence_timeout_spinbox.valueChanged.connect(
+            self._question_silence_timeout_changed
+        )
+        self.tts_voice_combo = QComboBox()
+        self.tts_voice_combo.setObjectName("ttsVoiceCombo")
+        self.tts_voice_combo.addItems(GEMINI_TTS_VOICES)
+        self.tts_voice_combo.setCurrentText(DEFAULT_GEMINI_TTS_VOICE)
+        self.tts_speed_spinbox = QDoubleSpinBox()
+        self.tts_speed_spinbox.setObjectName("ttsSpeedSpinBox")
+        self.tts_speed_spinbox.setRange(0.75, 1.5)
+        self.tts_speed_spinbox.setSingleStep(0.05)
+        self.tts_speed_spinbox.setDecimals(2)
+        self.tts_speed_spinbox.setSuffix("×")
+        self.tts_speed_spinbox.setValue(1.0)
+        self.tts_volume_slider = QSlider(Qt.Orientation.Horizontal)
+        self.tts_volume_slider.setObjectName("ttsVolumeSlider")
+        self.tts_volume_slider.setRange(0, 100)
+        self.tts_volume_slider.setValue(80)
+        self.tts_volume_slider.setToolTip("Spoken answer output volume")
+        self.tts_usage_label = QLabel("Speech usage: —")
+        self.tts_usage_label.setObjectName("ttsUsageLabel")
+        self.tts_usage_label.setWordWrap(True)
         self.wake_word_activation_label = QLabel("Assistant not activated")
         self.wake_word_activation_label.setObjectName("wakeWordActivationLabel")
+        self.voice_stop_button = QPushButton("Stop speaking / interrupt")
+        self.voice_stop_button.setObjectName("voiceStopButton")
+        self.voice_stop_button.setEnabled(False)
+        self.voice_stop_button.clicked.connect(self._stop_voice_response)
+        self.voice_interruption_checkbox = QCheckBox(
+            "Allow manual interruption"
+        )
+        self.voice_interruption_checkbox.setObjectName(
+            "voiceInterruptionCheckbox"
+        )
+        self.voice_interruption_checkbox.setChecked(True)
+        self.voice_interruption_checkbox.toggled.connect(
+            self._voice_interruption_changed
+        )
         self.manual_activation_button = QPushButton("Activate assistant")
         self.manual_activation_button.setObjectName("manualActivationButton")
         self.manual_activation_button.clicked.connect(
@@ -277,6 +349,11 @@ class MainWindow(QMainWindow):
         self._activation_reset_timer.setInterval(5_000)
         self._activation_reset_timer.timeout.connect(
             self._reset_assistant_activation
+        )
+        self._speech_completion_timer = QTimer(self)
+        self._speech_completion_timer.setInterval(100)
+        self._speech_completion_timer.timeout.connect(
+            self._check_speech_playback_completion
         )
         self.document_search_timer = QTimer(self)
         self.document_search_timer.setSingleShot(True)
@@ -318,12 +395,20 @@ class MainWindow(QMainWindow):
         self.audio_manager.output_selection_rejected.connect(
             self._restore_output_selection
         )
-        self.wake_word_service = WakeWordService()
+        self.wake_word_service = WakeWordService(
+            silence_timeout_seconds=self.question_silence_timeout_spinbox.value()
+        )
         self.wake_word_service.status_changed.connect(
             self._wake_word_status_changed
         )
         self.wake_word_service.wake_word_detected.connect(
             self._wake_word_detected
+        )
+        self.wake_word_service.question_listening_started.connect(
+            self._voice_question_started
+        )
+        self.wake_word_service.question_ready.connect(
+            self._voice_question_ready
         )
         self.wake_word_service.error_occurred.connect(
             self._wake_word_failed
@@ -346,6 +431,12 @@ class MainWindow(QMainWindow):
         )
         self.transcription_service.usage_changed.connect(
             self._transcription_usage_changed
+        )
+        self.transcription_service.question_transcribed.connect(
+            self._voice_question_transcribed
+        )
+        self.transcription_service.question_error.connect(
+            self._voice_question_failed
         )
         self.document_library = DocumentLibrary(DOCUMENTS_DIRECTORY)
         self.document_library.documents_changed.connect(
@@ -377,6 +468,18 @@ class MainWindow(QMainWindow):
         self.assistant_service.conversation_cleared.connect(
             self.assistant_conversation_view.clear
         )
+        self.speech_service = GeminiSpeechService()
+        self.speech_service.status_changed.connect(self._speech_status_changed)
+        self.speech_service.audio_chunk_ready.connect(
+            self._speech_audio_chunk_ready
+        )
+        self.speech_service.speech_completed.connect(
+            self._speech_generation_completed
+        )
+        self.speech_service.usage_changed.connect(
+            self.tts_usage_label.setText
+        )
+        self.speech_service.error_occurred.connect(self._speech_failed)
         self.document_library.scan_documents()
         self._startup_retry_timer = QTimer(self)
         self._startup_retry_timer.setInterval(350)
@@ -510,16 +613,29 @@ class MainWindow(QMainWindow):
         wake_word_layout.setSpacing(8)
         wake_word_layout.addWidget(self.wake_word_enabled_checkbox)
         wake_word_layout.addWidget(self.wake_word_status_label)
+        wake_word_layout.addWidget(self.voice_state_label)
+        voice_settings = QFormLayout()
+        voice_settings.addRow(
+            "Question end silence",
+            self.question_silence_timeout_spinbox,
+        )
+        voice_settings.addRow("Speech voice", self.tts_voice_combo)
+        voice_settings.addRow("Speaking speed", self.tts_speed_spinbox)
+        voice_settings.addRow("Speaking volume", self.tts_volume_slider)
+        wake_word_layout.addLayout(voice_settings)
+        wake_word_layout.addWidget(self.tts_usage_label)
         activation_row = QHBoxLayout()
         activation_row.addWidget(self.wake_word_activation_label)
         activation_row.addStretch()
+        activation_row.addWidget(self.voice_interruption_checkbox)
+        activation_row.addWidget(self.voice_stop_button)
         activation_row.addWidget(self.manual_activation_button)
         wake_word_layout.addLayout(activation_row)
         wake_word_note = QLabel(
-            "Live transcription hearing “Gemini, speak” does not activate the "
-            "assistant. Enable this local detector and wait for “Listening locally”. "
-            "If live transcription is also running, its separate audio stream "
-            "continues to Gemini."
+            "Wake detection and question silence detection are local. Only the "
+            "captured question is sent to Gemini transcription; the answer is "
+            "sent to Gemini speech generation. While Gemini speaks, microphone "
+            "capture is stopped to prevent feedback."
         )
         wake_word_note.setWordWrap(True)
         wake_word_note.setStyleSheet("color: #475467; font-size: 9pt;")
@@ -791,15 +907,19 @@ class MainWindow(QMainWindow):
         )
         if not active:
             self.input_level_bar.setValue(0)
-            if self._listening_requested and requested:
+            if self._transcription_stream_active:
                 self.transcription_service.pause_capture()
+                self._transcription_stream_active = False
             elif not self._transcription_error and not self._pending_transcription_start:
                 self.transcription_service.stop_capture()
-        elif self._listening_requested:
+        elif self._listening_requested and not self._transcription_stream_active:
             self._transcription_error = False
             self.transcription_service.start_capture(sample_rate)
+            self._transcription_stream_active = True
         elif not self._pending_transcription_start:
-            self.transcription_service.stop_capture()
+            if self._transcription_stream_active:
+                self.transcription_service.stop_capture()
+                self._transcription_stream_active = False
         self._update_status()
 
     def _transcription_model_ready(self) -> None:
@@ -816,7 +936,14 @@ class MainWindow(QMainWindow):
 
     def _set_wake_word_enabled(self, enabled: bool) -> None:
         if enabled:
+            if self.input_device_combo.currentData() is None:
+                self.wake_word_enabled_checkbox.setChecked(False)
+                self._show_audio_error(
+                    "Select an available microphone before enabling voice interaction."
+                )
+                return
             self._wake_word_enabled = True
+            self._voice_interaction_enabled = True
             self._wake_recovery_timer.start()
             self._wake_audio_subscription = (
                 self.audio_manager.subscribe_capture_chunks()
@@ -826,12 +953,24 @@ class MainWindow(QMainWindow):
                 self.input_device_combo.currentData()
             )
             self.audio_manager.start_capture()
+            self._set_voice_state(
+                VoiceInteractionState.WAKE_WORD_LISTENING,
+                "Loading the local wake-word detector...",
+            )
             return
 
         self._wake_word_enabled = False
+        self._voice_interaction_enabled = False
         self._wake_recovery_timer.stop()
         self.wake_word_service.disable()
         self.wake_word_service.set_capture_state(False)
+        self._voice_turn_active = False
+        self._voice_speaking = False
+        self._voice_resume_transcription = False
+        self.transcription_service.cancel_question_transcription()
+        self.assistant_service.cancel_pending()
+        self.speech_service.cancel()
+        self.audio_manager.stop_playback()
         if self._wake_audio_subscription is not None:
             self.audio_manager.unsubscribe_capture_chunks(
                 self._wake_audio_subscription
@@ -840,9 +979,16 @@ class MainWindow(QMainWindow):
         if not self._listening_requested:
             self.audio_manager.stop_capture()
         self._wake_word_status_changed(
-            "Off. Enable local wake-word detection and wait for “Listening locally”."
+            "Off. Enable voice interaction to use the wake phrase."
+        )
+        self._set_voice_state(
+            VoiceInteractionState.IDLE,
+            "Voice interaction is off.",
         )
         self._update_status()
+
+    def _question_silence_timeout_changed(self, seconds: float) -> None:
+        self.wake_word_service.set_silence_timeout(seconds)
 
     def _retry_wake_word_capture(self) -> None:
         if (
@@ -855,19 +1001,265 @@ class MainWindow(QMainWindow):
     def _wake_word_status_changed(self, status: str) -> None:
         self.wake_word_status_label.setText(status)
         self.wake_word_status_label.setToolTip(status)
+        if not self._voice_interaction_enabled:
+            return
+        if "Listening locally" in status:
+            self._set_voice_state(VoiceInteractionState.WAKE_WORD_LISTENING, status)
+        elif "Listening for your question" in status:
+            self._set_voice_state(VoiceInteractionState.QUESTION_LISTENING, status)
+        elif "Transcribing your question" in status:
+            self._set_voice_state(VoiceInteractionState.TRANSCRIBING, status)
+        elif status.startswith("No clear question"):
+            self._finish_voice_turn(
+                VoiceInteractionState.ERROR,
+                "No clear question was recognized. Try again.",
+            )
+        elif status.startswith("Microphone disconnected"):
+            self._finish_voice_turn(
+                VoiceInteractionState.ERROR,
+                status,
+            )
+        elif status.startswith("Wake-word detection failed"):
+            self._set_voice_state(VoiceInteractionState.ERROR, status)
+
+    def _set_voice_state(
+        self,
+        state: VoiceInteractionState,
+        detail: str,
+    ) -> None:
+        self._voice_state = state
+        self.voice_state_label.setText(f"{state.value} · {detail}")
+        color = {
+            VoiceInteractionState.IDLE: "#667085",
+            VoiceInteractionState.WAKE_WORD_LISTENING: "#027a48",
+            VoiceInteractionState.QUESTION_LISTENING: "#175cd3",
+            VoiceInteractionState.TRANSCRIBING: "#175cd3",
+            VoiceInteractionState.THINKING: "#175cd3",
+            VoiceInteractionState.SPEAKING: "#175cd3",
+            VoiceInteractionState.ERROR: "#b42318",
+        }[state]
+        self.voice_state_label.setStyleSheet(
+            f"color: {color}; font-weight: 600;"
+        )
+        self.voice_stop_button.setEnabled(
+            self._voice_turn_active
+            and (
+                not self._voice_speaking
+                or self.voice_interruption_checkbox.isChecked()
+            )
+        )
+
+    def _voice_interruption_changed(self, _: bool) -> None:
+        self.voice_stop_button.setEnabled(
+            self._voice_turn_active
+            and (
+                not self._voice_speaking
+                or self.voice_interruption_checkbox.isChecked()
+            )
+        )
 
     def _wake_word_detected(self) -> None:
         self._activate_assistant("Wake phrase detected")
 
     def _manual_assistant_activation(self) -> None:
+        if self._voice_interaction_enabled:
+            self.wake_word_service.manual_activate()
+            return
         self._activate_assistant("Manually activated")
 
+    def _voice_question_started(self) -> None:
+        if not self._voice_interaction_enabled:
+            return
+        if not self._voice_turn_active:
+            self._voice_turn_active = True
+            self._voice_resume_transcription = (
+                self._listening_requested and self._transcription_stream_active
+            )
+            if self._transcription_stream_active:
+                self.transcription_service.pause_capture()
+                self._transcription_stream_active = False
+        self._set_voice_state(
+            VoiceInteractionState.QUESTION_LISTENING,
+            "Ask your question now; pause when you are finished.",
+        )
+        self._activate_assistant("Listening for your question")
+
+    def _voice_question_ready(self, samples: object, sample_rate: int) -> None:
+        if not self._voice_interaction_enabled or not isinstance(samples, np.ndarray):
+            return
+        self._set_voice_state(
+            VoiceInteractionState.TRANSCRIBING,
+            "Transcribing the captured question with Gemini Live.",
+        )
+        if not self.transcription_service.transcribe_question(samples, sample_rate):
+            self._finish_voice_turn(
+                VoiceInteractionState.ERROR,
+                "Could not start question transcription.",
+            )
+
+    def _voice_question_transcribed(self, question: str) -> None:
+        normalized_question = question.strip()
+        if not normalized_question:
+            self._voice_question_failed("No clear question was recognized.")
+            return
+        self._set_voice_state(
+            VoiceInteractionState.THINKING,
+            "Retrieving lecture context and asking Gemini.",
+        )
+        accepted = self.assistant_service.ask(
+            normalized_question,
+            self.transcription_service.get_recent_transcript(),
+            detect_transcript_language(normalized_question),
+            self.response_style_combo.currentText(),
+        )
+        if not accepted:
+            self._finish_voice_turn(
+                VoiceInteractionState.ERROR,
+                "Gemini could not accept the spoken question.",
+            )
+            return
+        self._append_assistant_message("You (voice)", normalized_question)
+
+    def _voice_question_failed(self, message: str) -> None:
+        if not self._voice_turn_active:
+            return
+        self._append_assistant_message("Voice interaction", message)
+        self._finish_voice_turn(VoiceInteractionState.ERROR, message)
+
+    def _speech_status_changed(self, status: str) -> None:
+        if self._voice_turn_active and "Generating speech" in status:
+            self._set_voice_state(
+                VoiceInteractionState.THINKING,
+                status,
+            )
+
+    def _speech_audio_chunk_ready(self, samples: object, sample_rate: int) -> None:
+        if (
+            not self._voice_interaction_enabled
+            or not self._voice_turn_active
+            or not isinstance(samples, np.ndarray)
+            or sample_rate <= 0
+        ):
+            return
+        output_device = self.output_device_combo.currentData()
+        if not isinstance(output_device, int):
+            self._speech_failed(
+                "Select the VoiceMeeter virtual input in the speaker selector "
+                "before enabling spoken responses."
+            )
+            return
+        volume = self.tts_volume_slider.value() / 100
+        audio = np.clip(samples * volume, -1.0, 1.0).astype(np.float32, copy=False)
+        self._voice_speaking = True
+        self._set_voice_state(
+            VoiceInteractionState.SPEAKING,
+            "Streaming Gemini speech to the selected virtual output.",
+        )
+        self.audio_manager.select_output_device(output_device)
+        self.audio_manager.queue_audio(audio, sample_rate)
+
+    def _speech_generation_completed(self) -> None:
+        if not self._voice_turn_active:
+            return
+        self._speech_generation_finished = True
+        if self._speech_playback_seen and not self._playback_active:
+            self._finish_voice_turn(
+                VoiceInteractionState.WAKE_WORD_LISTENING,
+                "Answer finished. Waiting for the wake phrase.",
+            )
+            return
+        self._speech_completion_deadline = monotonic() + 5.0
+        self._speech_completion_timer.start()
+
+    def _check_speech_playback_completion(self) -> None:
+        if not self._voice_turn_active or not self._speech_generation_finished:
+            self._speech_completion_timer.stop()
+            return
+        if self._speech_playback_seen and not self._playback_active:
+            self._speech_completion_timer.stop()
+            self._finish_voice_turn(
+                VoiceInteractionState.WAKE_WORD_LISTENING,
+                "Answer finished. Waiting for the wake phrase.",
+            )
+        elif monotonic() >= self._speech_completion_deadline:
+            self._speech_completion_timer.stop()
+            self._speech_failed(
+                "Gemini generated speech, but the selected audio output did not play it."
+            )
+
+    def _speech_failed(self, message: str) -> None:
+        if not self._voice_turn_active:
+            return
+        self._append_assistant_message("Speech error", message)
+        self._finish_voice_turn(VoiceInteractionState.ERROR, message)
+
+    def _stop_voice_response(self) -> None:
+        if not self._voice_turn_active:
+            return
+        if self._voice_speaking and not self.voice_interruption_checkbox.isChecked():
+            return
+        self.transcription_service.cancel_question_transcription()
+        self.assistant_service.cancel_pending()
+        self.speech_service.cancel()
+        self.audio_manager.stop_playback()
+        self._finish_voice_turn(
+            VoiceInteractionState.WAKE_WORD_LISTENING,
+            "Interrupted. Waiting for the wake phrase.",
+        )
+
+    def _finish_voice_turn(
+        self,
+        state: VoiceInteractionState,
+        detail: str,
+    ) -> None:
+        was_speaking = self._voice_speaking
+        self._voice_turn_active = False
+        self._voice_speaking = False
+        self._speech_completion_timer.stop()
+        self._speech_generation_finished = False
+        self._speech_playback_seen = False
+        self.voice_stop_button.setEnabled(False)
+        if was_speaking:
+            self.audio_manager.stop_playback()
+        if (
+            self._voice_resume_transcription
+            and self._listening_requested
+            and self._capture_active
+        ):
+            self.transcription_service.start_capture(self._sample_rate)
+            self._transcription_stream_active = True
+        self._voice_resume_transcription = False
+        if self._voice_interaction_enabled:
+            self._set_voice_state(
+                VoiceInteractionState.WAKE_WORD_LISTENING
+                if state != VoiceInteractionState.ERROR
+                else state,
+                detail,
+            )
+            if state == VoiceInteractionState.ERROR:
+                QTimer.singleShot(
+                    2_500,
+                    lambda: self.wake_word_service.return_to_wake_listening()
+                    if self._voice_interaction_enabled
+                    else None,
+                )
+            else:
+                self.wake_word_service.return_to_wake_listening()
+        else:
+            self._set_voice_state(VoiceInteractionState.IDLE, detail)
+
     def _activate_assistant(self, reason: str) -> None:
-        self.wake_word_activation_label.setText(f"{reason} — enter your question.")
+        prompt = (
+            f"{reason} — speak your question."
+            if self._voice_interaction_enabled
+            else f"{reason} — enter your question."
+        )
+        self.wake_word_activation_label.setText(prompt)
         self.wake_word_activation_label.setStyleSheet(
             "color: #027a48; font-weight: 600;"
         )
-        self.assistant_question_input.setFocus(Qt.FocusReason.OtherFocusReason)
+        if not self._voice_interaction_enabled:
+            self.assistant_question_input.setFocus(Qt.FocusReason.OtherFocusReason)
         self._activation_reset_timer.start()
 
     def _reset_assistant_activation(self) -> None:
@@ -881,6 +1273,7 @@ class MainWindow(QMainWindow):
         self.wake_word_enabled_checkbox.blockSignals(False)
         self._set_wake_word_enabled(False)
         self._wake_word_status_changed(message)
+        self._set_voice_state(VoiceInteractionState.ERROR, message)
 
     def _transcription_status_changed(self, status: str, detail: str) -> None:
         self._set_transcription_status(status, detail)
@@ -1135,6 +1528,11 @@ class MainWindow(QMainWindow):
         self.assistant_status_label.setText(
             "Thinking…" if pending else "Ready"
         )
+        if pending and self._voice_turn_active:
+            self._set_voice_state(
+                VoiceInteractionState.THINKING,
+                "Gemini is preparing an answer.",
+            )
         self.assistant_send_button.setEnabled(
             not pending
             and bool(self.assistant_question_input.toPlainText().strip())
@@ -1151,6 +1549,19 @@ class MainWindow(QMainWindow):
                 for index, reference in enumerate(result.references, start=1)
             )
             self._append_assistant_message("PDF references", citations)
+        if self._voice_turn_active:
+            self._speech_generation_finished = False
+            self._speech_playback_seen = False
+            self._voice_speaking = False
+            if not self.speech_service.speak(
+                result.answer,
+                self.tts_voice_combo.currentText(),
+                self.tts_speed_spinbox.value(),
+            ):
+                self._finish_voice_turn(
+                    VoiceInteractionState.ERROR,
+                    "Could not start Gemini speech generation.",
+                )
 
     def _assistant_error(self, message: str) -> None:
         self.assistant_status_label.setText("Error")
@@ -1159,6 +1570,9 @@ class MainWindow(QMainWindow):
         self.assistant_send_button.setEnabled(
             bool(self.assistant_question_input.toPlainText().strip())
         )
+        if self._voice_turn_active:
+            self._append_assistant_message("Voice interaction", message)
+            self._finish_voice_turn(VoiceInteractionState.ERROR, message)
 
     def _append_assistant_message(self, speaker: str, message: str) -> None:
         cursor = self.assistant_conversation_view.textCursor()
@@ -1191,6 +1605,7 @@ class MainWindow(QMainWindow):
         self._pending_transcription_start = False
         self._listening_requested = False
         self._transcription_error = True
+        self._transcription_stream_active = False
         self.listen_button.setText("Start listening")
         self.listen_button.setEnabled(
             self.input_device_combo.currentData() is not None
@@ -1207,8 +1622,15 @@ class MainWindow(QMainWindow):
             not active and self.output_device_combo.currentData() is not None
         )
         self.stop_playback_button.setEnabled(active)
+        if active and self._voice_speaking and self._voice_turn_active:
+            self._speech_playback_seen = True
+            self._set_voice_state(
+                VoiceInteractionState.SPEAKING,
+                "Playing the Gemini answer.",
+            )
         if not active:
             self.output_level_bar.setValue(0)
+            self._check_speech_playback_completion()
         self._update_status()
 
     def _update_status(self) -> None:
@@ -1257,6 +1679,7 @@ class MainWindow(QMainWindow):
         self.document_library.close()
         self.assistant_service.shutdown()
         self.transcription_service.shutdown()
+        self.speech_service.shutdown()
         self.wake_word_service.shutdown()
         if self._wake_audio_subscription is not None:
             self.audio_manager.unsubscribe_capture_chunks(

@@ -248,8 +248,12 @@ class _AudioWorker:
             self._queue_audio(audio, rate)
 
     def stop_playback(self) -> None:
-        self._resume_capture_after_playback = False
         self._close_playback()
+        while True:
+            try:
+                self._audio_queue.get_nowait()
+            except Empty:
+                break
         self._resume_capture()
 
     def shutdown(self) -> None:

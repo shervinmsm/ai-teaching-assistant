@@ -6,6 +6,10 @@ LANGUAGES = ("English", "Persian (فارسی)", "Mixed (فارسی + English)")
 DEFAULT_RESPONSE_STYLE = "Concise"
 RESPONSE_STYLES = ("Concise", "Balanced")
 WAKE_WORD_COOLDOWN_SECONDS = 4.0
+DEFAULT_QUESTION_SILENCE_TIMEOUT_SECONDS = 1.2
+GEMINI_TTS_MODEL = "gemini-3.8-flash-tts"
+GEMINI_TTS_VOICES = ("Kore", "Aoede", "Puck", "Charon", "Fenrir", "Leda")
+DEFAULT_GEMINI_TTS_VOICE = "Kore"
 
 GEMINI_ASSISTANT_MODEL = "gemini-3.8-flash"
 ASSISTANT_MAX_QUESTION_CHARACTERS = 2_000

@@ -19,6 +19,7 @@ from audio.capture import AudioCapture
 from audio.manager import AudioManager, _AudioWorker
 from audio.wake_word import (
     LocalWakeWordDetector,
+    QuestionVoiceActivityDetector,
     VOSK_MODEL_NAME,
     WakeWordError,
     WakeWordService,
@@ -71,6 +72,68 @@ def _ignore_callback(*arguments: object) -> None:
 
 
 class WakeWordTests(unittest.TestCase):
+    def test_question_vad_captures_speech_until_configured_silence(self) -> None:
+        current_time = [0.0]
+        vad = QuestionVoiceActivityDetector(
+            sample_rate=16_000,
+            silence_timeout_seconds=0.8,
+            clock=lambda: current_time[0],
+        )
+        silence = np.zeros(1_600, dtype=np.float32)
+        speech = np.full(1_600, 0.1, dtype=np.float32)
+
+        self.assertEqual(vad.process_chunk(silence), (False, None))
+        current_time[0] = 0.1
+        self.assertEqual(vad.process_chunk(speech), (False, None))
+        current_time[0] = 0.2
+        self.assertEqual(vad.process_chunk(speech), (False, None))
+        current_time[0] = 0.3
+        self.assertEqual(vad.process_chunk(speech), (True, None))
+        for timestamp in (0.4, 0.5, 0.6):
+            current_time[0] = timestamp
+            self.assertEqual(vad.process_chunk(speech), (False, None))
+        current_time[0] = 0.7
+        self.assertEqual(vad.process_chunk(silence), (False, None))
+        current_time[0] = 1.3
+        self.assertIsNone(vad.process_chunk(silence)[1])
+        current_time[0] = 1.41
+        completed = vad.process_chunk(silence)[1]
+
+        self.assertIsNotNone(completed)
+        assert completed is not None
+        self.assertGreaterEqual(completed.size, speech.size * 4)
+
+    def test_question_vad_calibrates_background_noise_before_detecting_speech(self) -> None:
+        current_time = [0.0]
+        vad = QuestionVoiceActivityDetector(
+            sample_rate=16_000,
+            silence_timeout_seconds=0.8,
+            clock=lambda: current_time[0],
+        )
+        background_noise = np.full(1_600, 0.01, dtype=np.float32)
+
+        for timestamp in (0.0, 0.1, 0.2, 0.3):
+            current_time[0] = timestamp
+            speech_started, completed = vad.process_chunk(background_noise)
+            self.assertFalse(speech_started)
+            self.assertIsNone(completed)
+
+    def test_question_vad_drops_silence_only_utterances(self) -> None:
+        current_time = [0.0]
+        vad = QuestionVoiceActivityDetector(
+            sample_rate=16_000,
+            silence_timeout_seconds=0.8,
+            clock=lambda: current_time[0],
+        )
+        current_time[0] = 10.1
+
+        speech_started, completed = vad.process_chunk(
+            np.zeros(1_600, dtype=np.float32)
+        )
+
+        self.assertFalse(speech_started)
+        self.assertIsNone(completed)
+
     def test_only_exact_wake_phrase_matches_and_cooldown_suppresses_repeats(self) -> None:
         current_time = [10.0]
         recognizer = _FakeRecognizer(

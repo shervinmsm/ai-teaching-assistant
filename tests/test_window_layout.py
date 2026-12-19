@@ -99,7 +99,7 @@ class MainWindowLayoutTests(unittest.TestCase):
             self.assertTrue(window.wake_word_enabled_checkbox.isEnabled())
             self.assertFalse(window.wake_word_enabled_checkbox.isChecked())
             self.assertTrue(window.manual_activation_button.isEnabled())
-            self.assertIn("local Vosk", window.wake_word_enabled_checkbox.toolTip())
+            self.assertIn("Wake detection", window.wake_word_enabled_checkbox.toolTip())
             self.assertIn("Off", window.wake_word_status_label.text())
         finally:
             window.close()
@@ -110,6 +110,19 @@ class MainWindowLayoutTests(unittest.TestCase):
             window._manual_assistant_activation()
             self.assertIn("Manually activated", window.wake_word_activation_label.text())
             self.assertIn("enter your question", window.wake_word_activation_label.text())
+        finally:
+            window.close()
+
+    def test_wake_capture_does_not_start_continuous_gemini_transcription(self) -> None:
+        window = self._create_window()
+        try:
+            window._wake_word_enabled = True
+            window._voice_interaction_enabled = True
+            window._capture_state_changed(True, 16_000, True)
+
+            self.assertFalse(window._transcription_stream_active)
+            self.assertFalse(window.transcription_service._capture_active)
+            self.assertEqual(window.listen_button.text(), "Start listening")
         finally:
             window.close()
 

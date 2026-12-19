@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import math
 import os
+from collections import deque
+from enum import Enum
 from pathlib import Path, PurePosixPath
 from queue import Empty
 import re
@@ -32,6 +34,24 @@ MAX_MODEL_ARCHIVE_BYTES = 100 * 1024 * 1024
 MAX_MODEL_CONTENT_BYTES = 250 * 1024 * 1024
 DOWNLOAD_CHUNK_BYTES = 64 * 1024
 CAPTURE_QUEUE_TIMEOUT_SECONDS = 0.1
+DEFAULT_QUESTION_SILENCE_TIMEOUT_SECONDS = 1.2
+QUESTION_MAX_DURATION_SECONDS = 30.0
+QUESTION_NO_SPEECH_TIMEOUT_SECONDS = 10.0
+QUESTION_MIN_SPEECH_SECONDS = 0.25
+QUESTION_PRE_ROLL_SECONDS = 0.25
+QUESTION_NOISE_CALIBRATION_SECONDS = 0.3
+QUESTION_MIN_RMS = 0.008
+QUESTION_MAX_AUDIO_SECONDS = 35.0
+
+
+class VoiceInteractionState(str, Enum):
+    IDLE = "IDLE"
+    WAKE_WORD_LISTENING = "WAKE_WORD_LISTENING"
+    QUESTION_LISTENING = "QUESTION_LISTENING"
+    TRANSCRIBING = "TRANSCRIBING"
+    THINKING = "THINKING"
+    SPEAKING = "SPEAKING"
+    ERROR = "ERROR"
 
 
 class CaptureChunkQueue(Protocol):
@@ -64,6 +84,116 @@ class VoskRecognizer(Protocol):
 class WakeWordDetector(Protocol):
     def process_chunk(self, samples: np.ndarray) -> bool:
         ...
+
+
+class QuestionVoiceActivityDetector:
+    """Capture a bounded question until sustained silence follows detected speech."""
+
+    def __init__(
+        self,
+        sample_rate: int,
+        silence_timeout_seconds: float = DEFAULT_QUESTION_SILENCE_TIMEOUT_SECONDS,
+        clock: Callable[[], float] = monotonic,
+    ) -> None:
+        if sample_rate <= 0:
+            raise ValueError("Question audio sample rate must be positive.")
+        if not 0.4 <= silence_timeout_seconds <= 5.0:
+            raise ValueError("Silence timeout must be between 0.4 and 5 seconds.")
+        self.sample_rate = sample_rate
+        self.silence_timeout_seconds = silence_timeout_seconds
+        self._clock = clock
+        self._started_at = clock()
+        self._speech_started_at: float | None = None
+        self._last_speech_at: float | None = None
+        self._noise_floor = QUESTION_MIN_RMS / 3
+        self._pre_roll: deque[np.ndarray] = deque()
+        self._pre_roll_frames = 0
+        self._audio: list[np.ndarray] = []
+        self._audio_frames = 0
+        self._finished = False
+
+    @property
+    def speech_started(self) -> bool:
+        return self._speech_started_at is not None
+
+    def process_chunk(self, samples: np.ndarray) -> tuple[bool, np.ndarray | None]:
+        if self._finished:
+            return False, None
+        now = self._clock()
+        audio = np.nan_to_num(samples, copy=True, nan=0.0, posinf=1.0, neginf=-1.0)
+        if audio.ndim != 1 or audio.size == 0:
+            return False, None
+        rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float64))))
+        threshold = max(QUESTION_MIN_RMS, self._noise_floor * 2.8)
+        is_speech = rms >= threshold
+
+        if self._speech_started_at is None:
+            calibrating_noise = (
+                now - self._started_at < QUESTION_NOISE_CALIBRATION_SECONDS
+            )
+            if is_speech and not calibrating_noise:
+                self._speech_started_at = now
+                self._last_speech_at = now
+                self._audio.extend(self._pre_roll)
+                self._audio.append(audio)
+                self._audio_frames = self._pre_roll_frames + audio.size
+                self._pre_roll.clear()
+                self._pre_roll_frames = 0
+                return True, None
+
+            if not is_speech or calibrating_noise:
+                self._noise_floor = min(
+                    QUESTION_MIN_RMS,
+                    self._noise_floor * 0.95 + rms * 0.05,
+                )
+            self._pre_roll.append(audio)
+            self._pre_roll_frames += audio.size
+            while (
+                self._pre_roll
+                and self._pre_roll_frames > self.sample_rate * QUESTION_PRE_ROLL_SECONDS
+            ):
+                discarded = self._pre_roll.popleft()
+                self._pre_roll_frames -= discarded.size
+            if now - self._started_at >= QUESTION_NO_SPEECH_TIMEOUT_SECONDS:
+                return False, self._finish()
+        else:
+            self._audio.append(audio)
+            self._audio_frames += audio.size
+            if is_speech:
+                self._last_speech_at = now
+
+            elapsed = now - self._started_at
+            silence_elapsed = now - (self._last_speech_at or now)
+            no_speech_timeout = (
+                self._speech_started_at is None
+                and elapsed >= QUESTION_NO_SPEECH_TIMEOUT_SECONDS
+            )
+            too_long = elapsed >= QUESTION_MAX_DURATION_SECONDS
+            silence_ended = (
+                self._speech_started_at is not None
+                and silence_elapsed >= self.silence_timeout_seconds
+            )
+            if no_speech_timeout or too_long or silence_ended:
+                return False, self._finish()
+
+        if now - self._started_at >= QUESTION_MAX_DURATION_SECONDS:
+            return False, self._finish()
+        if self._audio_frames >= self.sample_rate * QUESTION_MAX_AUDIO_SECONDS:
+            return False, self._finish()
+        return False, None
+
+    def _finish(self) -> np.ndarray | None:
+        self._finished = True
+        if (
+            self._speech_started_at is None
+            or self._last_speech_at is None
+            or self._last_speech_at - self._speech_started_at
+            < QUESTION_MIN_SPEECH_SECONDS
+        ):
+            return None
+        if not self._audio:
+            return None
+        return np.concatenate(self._audio).astype(np.float32, copy=False)
 
 
 def _model_cache_directory() -> Path:
@@ -261,16 +391,20 @@ class WakeWordService(QObject):
 
     status_changed = Signal(str)
     wake_word_detected = Signal()
+    question_listening_started = Signal()
+    question_ready = Signal(object, int)
     error_occurred = Signal(str)
 
     def __init__(
         self,
         cooldown_seconds: float = WAKE_WORD_COOLDOWN_SECONDS,
+        silence_timeout_seconds: float = DEFAULT_QUESTION_SILENCE_TIMEOUT_SECONDS,
         model_loader: Callable[[Callable[[str], None]], object] = _load_vosk_model,
         detector_factory: Callable[[object, int, float], WakeWordDetector] | None = None,
     ) -> None:
         super().__init__()
         self._cooldown_seconds = cooldown_seconds
+        self._silence_timeout_seconds = silence_timeout_seconds
         self._model_loader = model_loader
         self._detector_factory = detector_factory or self._create_detector
         self._lock = Lock()
@@ -281,6 +415,9 @@ class WakeWordService(QObject):
         self._sample_rate = 0
         self._capture_epoch = 0
         self._audio_queue: CaptureChunkQueue | None = None
+        self._question_recorder: QuestionVoiceActivityDetector | None = None
+        self._question_mode = False
+        self._turn_in_progress = False
         self._thread = Thread(target=self._run, name="WakeWordService", daemon=True)
         self._thread.start()
 
@@ -304,23 +441,79 @@ class WakeWordService(QObject):
             self._enabled = False
             self._audio_queue = None
             self._capture_epoch += 1
+            self._question_mode = False
+            self._question_recorder = None
+            self._turn_in_progress = False
         self._wake_event.set()
         self.status_changed.emit("Wake-word detection stopped.")
 
+    def set_silence_timeout(self, silence_timeout_seconds: float) -> None:
+        if not 0.4 <= silence_timeout_seconds <= 5.0:
+            raise ValueError("Silence timeout must be between 0.4 and 5 seconds.")
+        with self._lock:
+            self._silence_timeout_seconds = silence_timeout_seconds
+
+    def manual_activate(self) -> None:
+        with self._lock:
+            if not self._enabled or not self._capture_active:
+                return
+            self._begin_question_locked()
+        self.wake_word_detected.emit()
+        self.question_listening_started.emit()
+        self.status_changed.emit("Listening for your question...")
+
+    def return_to_wake_listening(self) -> None:
+        with self._lock:
+            if not self._enabled:
+                return
+            self._question_mode = False
+            self._question_recorder = None
+            self._turn_in_progress = False
+            self._capture_epoch += 1
+            audio_queue = self._audio_queue
+        if audio_queue is not None:
+            self._discard_audio(audio_queue)
+        self.status_changed.emit("Listening locally for “Gemini, speak.”")
+        self._wake_event.set()
+
     def set_capture_state(self, active: bool, sample_rate: int = 0) -> None:
+        question_interrupted = False
         with self._lock:
             if self._capture_active != active or self._sample_rate != sample_rate:
                 self._capture_epoch += 1
             self._capture_active = active
             self._sample_rate = sample_rate if active else 0
             audio_queue = self._audio_queue
+            if not active:
+                question_interrupted = self._question_mode
+                self._question_mode = False
+                self._question_recorder = None
+                if question_interrupted:
+                    self._turn_in_progress = False
         if not active and audio_queue is not None:
-            while True:
-                try:
-                    audio_queue.get_nowait()
-                except Empty:
-                    break
+            self._discard_audio(audio_queue)
+        if question_interrupted:
+            self.status_changed.emit(
+                "Microphone disconnected during the question. Listening will resume "
+                "when capture returns."
+            )
         self._wake_event.set()
+
+    @staticmethod
+    def _discard_audio(audio_queue: CaptureChunkQueue) -> None:
+        while True:
+            try:
+                audio_queue.get_nowait()
+            except Empty:
+                return
+
+    def _begin_question_locked(self) -> None:
+        self._question_mode = True
+        self._turn_in_progress = True
+        self._question_recorder = QuestionVoiceActivityDetector(
+            self._sample_rate,
+            self._silence_timeout_seconds,
+        )
 
     def shutdown(self) -> None:
         self._shutdown_event.set()
@@ -352,6 +545,9 @@ class WakeWordService(QObject):
                 sample_rate = self._sample_rate
                 capture_epoch = self._capture_epoch
                 audio_queue = self._audio_queue
+                question_mode = self._question_mode
+                question_recorder = self._question_recorder
+                turn_in_progress = self._turn_in_progress
 
             if not enabled:
                 model = None
@@ -372,6 +568,10 @@ class WakeWordService(QObject):
                     self._wake_event.wait(0.25)
                     self._wake_event.clear()
                     continue
+                if turn_in_progress and not question_mode:
+                    self._wake_event.wait(0.1)
+                    self._wake_event.clear()
+                    continue
 
                 if detector is None or current_epoch != capture_epoch:
                     detector = self._detector_factory(
@@ -390,11 +590,42 @@ class WakeWordService(QObject):
                 except Empty:
                     continue
 
+                if question_mode:
+                    recorder = question_recorder
+                    if recorder is None:
+                        continue
+                    speech_started, completed_audio = recorder.process_chunk(samples)
+                    if speech_started:
+                        self.question_listening_started.emit()
+                        self._set_status("Listening for your question...")
+                    if completed_audio is not None:
+                        with self._lock:
+                            still_enabled = self._enabled and self._capture_active
+                            self._question_mode = False
+                            self._question_recorder = None
+                        if still_enabled:
+                            self._discard_audio(audio_queue)
+                            self._set_status("Transcribing your question...")
+                            self.question_ready.emit(completed_audio, sample_rate)
+                    elif recorder._finished:
+                        with self._lock:
+                            self._question_mode = False
+                            self._turn_in_progress = False
+                            self._question_recorder = None
+                        self._set_status(
+                            "No clear question was heard. Listening for “Gemini, speak.”"
+                        )
+                    continue
+
                 if detector.process_chunk(samples):
                     with self._lock:
                         still_enabled = self._enabled and self._capture_active
+                        if still_enabled:
+                            self._begin_question_locked()
                     if still_enabled:
                         self.wake_word_detected.emit()
+                        self.question_listening_started.emit()
+                        self._set_status("Listening for your question...")
             except Exception as error:
                 message = f"Wake-word detection failed: {error}"
                 with self._lock:

@@ -137,6 +137,15 @@ class AssistantService(QObject):
         self.pending_changed.emit(False)
         self.conversation_cleared.emit()
 
+    def cancel_pending(self) -> None:
+        """Ignore an in-flight response without clearing conversation history."""
+        with self._lock:
+            if not self._pending:
+                return
+            self._generation += 1
+            self._pending = False
+        self.pending_changed.emit(False)
+
     def shutdown(self) -> None:
         with self._lock:
             self._closed = True

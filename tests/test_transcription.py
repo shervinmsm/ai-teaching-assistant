@@ -254,6 +254,24 @@ class TranscriptionServiceTests(unittest.TestCase):
         )
         return lambda: runtime, client
 
+    def test_vad_question_uses_existing_gemini_live_transcription_runtime(self) -> None:
+        source = _FakeAudioSource()
+        client_factory, client = self._create_client_factory(
+            ("What is the main idea?",)
+        )
+        service = TranscriptionService(source, client_factory=client_factory)
+        try:
+            question = service._transcribe_question_sync(
+                np.ones(GEMINI_SAMPLE_RATE, dtype=np.float32) * 0.1,
+                GEMINI_SAMPLE_RATE,
+            )
+
+            self.assertEqual(question, "What is the main idea?")
+            self.assertEqual(len(client.live_api.sessions), 1)
+            self.assertTrue(client.live_api.sessions[0].audio_chunks)
+        finally:
+            service.shutdown()
+
     def test_streams_english_and_persian_then_restarts(self) -> None:
         source = _FakeAudioSource()
         client_factory, client = self._create_client_factory(
