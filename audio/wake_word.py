@@ -390,9 +390,10 @@ class WakeWordService(QObject):
     """Run local wake-word detection on a subscribed copy of shared microphone audio."""
 
     status_changed = Signal(str)
-    wake_word_detected = Signal()
-    question_listening_started = Signal()
-    question_ready = Signal(object, int)
+    wake_word_detected = Signal(int)
+    question_listening_started = Signal(int)
+    question_ready = Signal(object, int, int)
+    question_capture_failed = Signal(int, str)
     error_occurred = Signal(str)
 
     def __init__(
@@ -418,6 +419,7 @@ class WakeWordService(QObject):
         self._question_recorder: QuestionVoiceActivityDetector | None = None
         self._question_mode = False
         self._turn_in_progress = False
+        self._turn_generation = 0
         self._thread = Thread(target=self._run, name="WakeWordService", daemon=True)
         self._thread.start()
 
@@ -444,6 +446,7 @@ class WakeWordService(QObject):
             self._question_mode = False
             self._question_recorder = None
             self._turn_in_progress = False
+            self._turn_generation += 1
         self._wake_event.set()
         self.status_changed.emit("Wake-word detection stopped.")
 
@@ -455,16 +458,28 @@ class WakeWordService(QObject):
 
     def manual_activate(self) -> None:
         with self._lock:
-            if not self._enabled or not self._capture_active:
+            if (
+                not self._enabled
+                or not self._capture_active
+                or self._question_mode
+            ):
                 return
-            self._begin_question_locked()
-        self.wake_word_detected.emit()
-        self.question_listening_started.emit()
+            turn_id = self._begin_question_locked()
+        self.wake_word_detected.emit(turn_id)
+        self.question_listening_started.emit(turn_id)
         self.status_changed.emit("Listening for your question...")
 
-    def return_to_wake_listening(self) -> None:
+    def return_to_wake_listening(
+        self,
+        expected_turn_id: int | None = None,
+    ) -> None:
         with self._lock:
             if not self._enabled:
+                return
+            if (
+                expected_turn_id is not None
+                and expected_turn_id != self._turn_generation
+            ):
                 return
             self._question_mode = False
             self._question_recorder = None
@@ -478,6 +493,7 @@ class WakeWordService(QObject):
 
     def set_capture_state(self, active: bool, sample_rate: int = 0) -> None:
         question_interrupted = False
+        interrupted_turn_id = -1
         with self._lock:
             if self._capture_active != active or self._sample_rate != sample_rate:
                 self._capture_epoch += 1
@@ -486,6 +502,7 @@ class WakeWordService(QObject):
             audio_queue = self._audio_queue
             if not active:
                 question_interrupted = self._question_mode
+                interrupted_turn_id = self._turn_generation
                 self._question_mode = False
                 self._question_recorder = None
                 if question_interrupted:
@@ -493,6 +510,10 @@ class WakeWordService(QObject):
         if not active and audio_queue is not None:
             self._discard_audio(audio_queue)
         if question_interrupted:
+            self.question_capture_failed.emit(
+                interrupted_turn_id,
+                "Microphone disconnected during the question.",
+            )
             self.status_changed.emit(
                 "Microphone disconnected during the question. Listening will resume "
                 "when capture returns."
@@ -507,13 +528,15 @@ class WakeWordService(QObject):
             except Empty:
                 return
 
-    def _begin_question_locked(self) -> None:
+    def _begin_question_locked(self) -> int:
+        self._turn_generation += 1
         self._question_mode = True
         self._turn_in_progress = True
         self._question_recorder = QuestionVoiceActivityDetector(
             self._sample_rate,
             self._silence_timeout_seconds,
         )
+        return self._turn_generation
 
     def shutdown(self) -> None:
         self._shutdown_event.set()
@@ -547,7 +570,7 @@ class WakeWordService(QObject):
                 audio_queue = self._audio_queue
                 question_mode = self._question_mode
                 question_recorder = self._question_recorder
-                turn_in_progress = self._turn_in_progress
+                turn_id = self._turn_generation
 
             if not enabled:
                 model = None
@@ -568,11 +591,6 @@ class WakeWordService(QObject):
                     self._wake_event.wait(0.25)
                     self._wake_event.clear()
                     continue
-                if turn_in_progress and not question_mode:
-                    self._wake_event.wait(0.1)
-                    self._wake_event.clear()
-                    continue
-
                 if detector is None or current_epoch != capture_epoch:
                     detector = self._detector_factory(
                         model,
@@ -596,22 +614,33 @@ class WakeWordService(QObject):
                         continue
                     speech_started, completed_audio = recorder.process_chunk(samples)
                     if speech_started:
-                        self.question_listening_started.emit()
+                        self.question_listening_started.emit(turn_id)
                         self._set_status("Listening for your question...")
                     if completed_audio is not None:
                         with self._lock:
                             still_enabled = self._enabled and self._capture_active
                             self._question_mode = False
                             self._question_recorder = None
+                            self._capture_epoch += 1
                         if still_enabled:
                             self._discard_audio(audio_queue)
                             self._set_status("Transcribing your question...")
-                            self.question_ready.emit(completed_audio, sample_rate)
+                            self.question_ready.emit(
+                                completed_audio,
+                                sample_rate,
+                                turn_id,
+                            )
                     elif recorder._finished:
                         with self._lock:
                             self._question_mode = False
                             self._turn_in_progress = False
                             self._question_recorder = None
+                            self._capture_epoch += 1
+                            failed_turn_id = self._turn_generation
+                        self.question_capture_failed.emit(
+                            failed_turn_id,
+                            "No clear question was heard. Please try again.",
+                        )
                         self._set_status(
                             "No clear question was heard. Listening for “Gemini, speak.”"
                         )
@@ -621,10 +650,10 @@ class WakeWordService(QObject):
                     with self._lock:
                         still_enabled = self._enabled and self._capture_active
                         if still_enabled:
-                            self._begin_question_locked()
+                            detected_turn_id = self._begin_question_locked()
                     if still_enabled:
-                        self.wake_word_detected.emit()
-                        self.question_listening_started.emit()
+                        self.wake_word_detected.emit(detected_turn_id)
+                        self.question_listening_started.emit(detected_turn_id)
                         self._set_status("Listening for your question...")
             except Exception as error:
                 message = f"Wake-word detection failed: {error}"

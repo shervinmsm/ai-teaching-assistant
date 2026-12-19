@@ -22,6 +22,7 @@ from audio.wake_word import (
     QuestionVoiceActivityDetector,
     VOSK_MODEL_NAME,
     WakeWordError,
+    WakeWordDetector,
     WakeWordService,
     _safe_extract_model,
 )
@@ -275,14 +276,117 @@ class WakeWordTests(unittest.TestCase):
         try:
             service.enable(audio_queue)
             service.set_capture_state(True, 16_000)
+            worker = service._thread
+            service.enable(audio_queue)
+            self.assertIs(service._thread, worker)
             audio_queue.put((np.zeros(1_024, dtype=np.float32), 1.0))
             deadline = monotonic() + 2.0
             while not activated.is_set() and monotonic() < deadline:
                 sleep(0.01)
             self.assertTrue(activated.is_set())
+            service.manual_activate()
+            with service._lock:
+                self.assertEqual(service._turn_generation, 1)
 
             service.disable()
             self.assertFalse(service.enabled)
+        finally:
+            service.shutdown()
+
+    def test_service_detects_interrupt_while_previous_turn_is_processing(self) -> None:
+        first_activation = Event()
+        second_activation = Event()
+        processed_chunks = [0]
+        audio_queue: Queue[tuple[np.ndarray, float]] = Queue(maxsize=4)
+
+        def load_model(status_callback: Callable[[str], None]) -> object:
+            del status_callback
+            return object()
+
+        def make_detector(
+            model: object,
+            sample_rate: int,
+            cooldown_seconds: float,
+        ) -> WakeWordDetector:
+            del model, sample_rate, cooldown_seconds
+
+            class InterruptDetector:
+                def process_chunk(self, samples: np.ndarray) -> bool:
+                    del samples
+                    processed_chunks[0] += 1
+                    if processed_chunks[0] == 1:
+                        first_activation.set()
+                    elif processed_chunks[0] == 2:
+                        second_activation.set()
+                    return True
+
+            return InterruptDetector()
+
+        service = WakeWordService(
+            model_loader=load_model,
+            detector_factory=make_detector,
+        )
+
+        def wait_for_turn_generation(expected: int) -> bool:
+            deadline = monotonic() + 2.0
+            while monotonic() < deadline:
+                with service._lock:
+                    if service._turn_generation >= expected:
+                        return True
+                sleep(0.01)
+            return False
+
+        try:
+            service.enable(audio_queue)
+            service.set_capture_state(True, 16_000)
+            audio_queue.put((np.zeros(1_024, dtype=np.float32), 1.0))
+            self.assertTrue(first_activation.wait(timeout=2.0))
+            self.assertTrue(wait_for_turn_generation(1))
+            with service._lock:
+                self.assertEqual(service._turn_generation, 1)
+                service._question_mode = False
+                service._question_recorder = None
+                service._turn_in_progress = True
+            sleep(0.3)
+            audio_queue.put((np.zeros(1_024, dtype=np.float32), 2.0))
+
+            self.assertTrue(second_activation.wait(timeout=2.0))
+            self.assertTrue(wait_for_turn_generation(2))
+            with service._lock:
+                self.assertEqual(service._turn_generation, 2)
+        finally:
+            service.shutdown()
+
+    def test_service_suppresses_wake_detection_without_capture_and_recovers(self) -> None:
+        activated = Event()
+        audio_queue: Queue[tuple[np.ndarray, float]] = Queue(maxsize=4)
+
+        def load_model(status_callback: Callable[[str], None]) -> object:
+            del status_callback
+            return object()
+
+        def make_detector(
+            model: object,
+            sample_rate: int,
+            cooldown_seconds: float,
+        ) -> _FakeDetector:
+            del model, sample_rate, cooldown_seconds
+            return _FakeDetector(activated)
+
+        service = WakeWordService(
+            model_loader=load_model,
+            detector_factory=make_detector,
+        )
+        try:
+            service.enable(audio_queue)
+            service.set_capture_state(False)
+            audio_queue.put((np.zeros(1_024, dtype=np.float32), 1.0))
+            sleep(0.1)
+            self.assertFalse(activated.is_set())
+
+            service.set_capture_state(True, 16_000)
+            audio_queue.put((np.zeros(1_024, dtype=np.float32), 2.0))
+            self.assertTrue(activated.wait(timeout=2.0))
         finally:
             service.shutdown()
 

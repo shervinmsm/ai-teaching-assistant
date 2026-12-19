@@ -61,26 +61,30 @@ class GeminiSpeechTests(unittest.TestCase):
             runtime_factory=lambda: _SpeechRuntime(client=client)
         )
         try:
-            audio_chunks: list[tuple[np.ndarray, int]] = []
-            completed: list[bool] = []
+            audio_chunks: list[tuple[np.ndarray, int, int, int]] = []
+            completed: list[tuple[int, int]] = []
             service.audio_chunk_ready.connect(
-                lambda samples, sample_rate: audio_chunks.append(
-                    (samples, sample_rate)
+                lambda samples, sample_rate, turn_id, generation: audio_chunks.append(
+                    (samples, sample_rate, turn_id, generation)
                 )
             )
-            service.speech_completed.connect(lambda: completed.append(True))
+            service.speech_completed.connect(
+                lambda turn_id, generation: completed.append((turn_id, generation))
+            )
             service._generate(
                 "The answer is 42.",
                 "Kore",
                 1.1,
                 generation=0,
+                turn_id=7,
             )
 
             self.assertEqual(len(audio_chunks), 1)
-            samples, sample_rate = audio_chunks[0]
+            samples, sample_rate, turn_id, generation = audio_chunks[0]
             self.assertEqual(sample_rate, 24_000)
             self.assertEqual(samples.shape, (4,))
-            self.assertEqual(completed, [True])
+            self.assertEqual((turn_id, generation), (7, 0))
+            self.assertEqual(completed, [(7, 0)])
             assert client.interactions.request is not None
             request = client.interactions.request
             self.assertEqual(request["model"], GEMINI_TTS_MODEL)

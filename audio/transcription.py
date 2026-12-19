@@ -247,8 +247,8 @@ class TranscriptionService(QObject):
     segment_ready = Signal(object)
     model_ready = Signal()
     usage_changed = Signal(str)
-    question_transcribed = Signal(str)
-    question_error = Signal(str)
+    question_transcribed = Signal(str, int)
+    question_error = Signal(str, int)
     error_occurred = Signal(str)
 
     def __init__(
@@ -303,6 +303,7 @@ class TranscriptionService(QObject):
         )
         self._question_generation = 0
         self._question_lock = Lock()
+        self._question_future: Future[str] | None = None
 
     def prepare(self) -> None:
         """Load the Gemini client asynchronously before opening the microphone."""
@@ -364,20 +365,26 @@ class TranscriptionService(QObject):
         """Return recent lecture text with timestamps and language labels."""
         return self._transcript.formatted()
 
-    def transcribe_question(self, samples: np.ndarray, sample_rate: int) -> bool:
+    def transcribe_question(
+        self,
+        samples: np.ndarray,
+        sample_rate: int,
+        turn_id: int = -1,
+    ) -> bool:
         """Transcribe one VAD-delimited question with the existing Gemini Live model."""
         audio = np.asarray(samples, dtype=np.float32).reshape(-1).copy()
         if sample_rate <= 0 or audio.size == 0:
-            self.question_error.emit("No question audio was captured.")
+            self.question_error.emit("No question audio was captured.", turn_id)
             return False
         if audio.size > sample_rate * MAX_QUESTION_AUDIO_SECONDS:
             self.question_error.emit(
-                f"Question audio cannot exceed {MAX_QUESTION_AUDIO_SECONDS:g} seconds."
+                f"Question audio cannot exceed {MAX_QUESTION_AUDIO_SECONDS:g} seconds.",
+                turn_id,
             )
             return False
         with self._question_lock:
             if self._shutdown.is_set():
-                self.question_error.emit("Transcription is shutting down.")
+                self.question_error.emit("Transcription is shutting down.", turn_id)
                 return False
             self._question_generation += 1
             generation = self._question_generation
@@ -389,12 +396,22 @@ class TranscriptionService(QObject):
                 sample_rate,
             )
         except RuntimeError as error:
-            self.question_error.emit(f"Could not start question transcription: {error}")
+            self.question_error.emit(
+                f"Could not start question transcription: {error}",
+                turn_id,
+            )
             return False
+        with self._question_lock:
+            accepted = generation == self._question_generation
+            if accepted:
+                self._question_future = future
+        if not accepted:
+            future.cancel()
         future.add_done_callback(
             lambda completed: self._complete_question_transcription(
                 completed,
                 generation,
+                turn_id,
             )
         )
         return True
@@ -402,6 +419,10 @@ class TranscriptionService(QObject):
     def cancel_question_transcription(self) -> None:
         with self._question_lock:
             self._question_generation += 1
+            future = self._question_future
+            self._question_future = None
+        if future is not None:
+            future.cancel()
 
     def shutdown(self) -> None:
         with self._state_lock:
@@ -481,17 +502,18 @@ class TranscriptionService(QObject):
         self,
         future: Future[str],
         generation: int,
+        turn_id: int,
     ) -> None:
         try:
             text = future.result()
             event_name = "question_transcribed"
-            arguments: tuple[object, ...] = (text,)
+            arguments: tuple[object, ...] = (text, turn_id)
         except _NoQuestionSpeechError as error:
             event_name = "question_error"
-            arguments = (str(error),)
+            arguments = (str(error), turn_id)
         except Exception as error:
             event_name = "question_error"
-            arguments = (self._describe_api_error(error),)
+            arguments = (self._describe_api_error(error), turn_id)
         if event_name == "question_error" and self._diagnostics is not None:
             self._diagnostics.increment("transcription_failures")
         with self._question_lock:
@@ -500,12 +522,19 @@ class TranscriptionService(QObject):
                 or self._shutdown.is_set()
             ):
                 return
+            self._question_future = None
         self._post_event(event_name, *arguments)
 
-    def _transcribe_question_sync(self, samples: np.ndarray, sample_rate: int) -> str:
+    def _transcribe_question_sync(
+        self,
+        samples: np.ndarray,
+        sample_rate: int,
+    ) -> str:
         request_started = monotonic()
         try:
-            return asyncio.run(self._transcribe_question_async(samples, sample_rate))
+            return asyncio.run(
+                self._transcribe_question_async(samples, sample_rate)
+            )
         finally:
             if self._diagnostics is not None:
                 self._diagnostics.record_gemini_request(

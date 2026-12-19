@@ -84,10 +84,10 @@ class GeminiSpeechService(QObject):
     """Generate speech off the GUI thread and ignore stale results after interruption."""
 
     status_changed = Signal(str)
-    audio_chunk_ready = Signal(object, int)
-    speech_completed = Signal()
+    audio_chunk_ready = Signal(object, int, int, int)
+    speech_completed = Signal(int, int)
     usage_changed = Signal(str)
-    error_occurred = Signal(str)
+    error_occurred = Signal(str, int, int)
 
     def __init__(
         self,
@@ -103,24 +103,41 @@ class GeminiSpeechService(QObject):
         )
         self._lock = Lock()
         self._generation = 0
+        self._future: Future[None] | None = None
         self._closed = False
 
-    def speak(self, text: str, voice: str, speed: float) -> bool:
+    def speak(
+        self,
+        text: str,
+        voice: str,
+        speed: float,
+        turn_id: int = -1,
+    ) -> bool:
         spoken_text = text.strip()
         if not spoken_text:
-            self.error_occurred.emit("There is no answer to speak.")
+            self.error_occurred.emit("There is no answer to speak.", turn_id, -1)
             return False
         if len(spoken_text) > TTS_MAX_TEXT_CHARACTERS:
             self.error_occurred.emit(
-                f"Spoken responses are limited to {TTS_MAX_TEXT_CHARACTERS:,} characters."
+                f"Spoken responses are limited to {TTS_MAX_TEXT_CHARACTERS:,} characters.",
+                turn_id,
+                -1,
             )
             return False
         if not 0.75 <= speed <= 1.5:
-            self.error_occurred.emit("Speaking speed must be between 0.75x and 1.5x.")
+            self.error_occurred.emit(
+                "Speaking speed must be between 0.75x and 1.5x.",
+                turn_id,
+                -1,
+            )
             return False
         with self._lock:
             if self._closed:
-                self.error_occurred.emit("Gemini speech is shutting down.")
+                self.error_occurred.emit(
+                    "Gemini speech is shutting down.",
+                    turn_id,
+                    -1,
+                )
                 return False
             self._generation += 1
             generation = self._generation
@@ -132,26 +149,50 @@ class GeminiSpeechService(QObject):
                 voice,
                 speed,
                 generation,
+                turn_id,
             )
         except RuntimeError as error:
-            self.error_occurred.emit(f"Could not start speech generation: {error}")
+            self.error_occurred.emit(
+                f"Could not start speech generation: {error}",
+                turn_id,
+                generation,
+            )
             return False
+        with self._lock:
+            accepted = generation == self._generation and not self._closed
+            if accepted:
+                self._future = future
+        if not accepted:
+            future.cancel()
         if self._diagnostics is not None:
             self._diagnostics.task_delta("speech_generation", 1)
         future.add_done_callback(
-            lambda completed: self._complete(completed, generation)
+            lambda completed: self._complete(completed, generation, turn_id)
         )
         return True
 
     def cancel(self) -> None:
         with self._lock:
             self._generation += 1
+            future = self._future
+            self._future = None
+        if future is not None:
+            future.cancel()
         self.status_changed.emit("Speech generation cancelled.")
+
+    @property
+    def generation(self) -> int:
+        with self._lock:
+            return self._generation
 
     def shutdown(self) -> None:
         with self._lock:
             self._closed = True
             self._generation += 1
+            future = self._future
+            self._future = None
+        if future is not None:
+            future.cancel()
         self._executor.shutdown(wait=False, cancel_futures=True)
 
     def _generate(
@@ -160,6 +201,7 @@ class GeminiSpeechService(QObject):
         voice: str,
         speed: float,
         generation: int = 0,
+        turn_id: int = -1,
     ) -> None:
         runtime = self._runtime_factory()
         request_started = monotonic()
@@ -219,7 +261,7 @@ class GeminiSpeechService(QObject):
                 while len(pending_audio) >= target_chunk_bytes:
                     raw_audio = bytes(pending_audio[:target_chunk_bytes])
                     del pending_audio[:target_chunk_bytes]
-                    self._emit_audio(raw_audio, generation)
+                    self._emit_audio(raw_audio, generation, turn_id)
                     emitted_frames += len(raw_audio) // 2
                     emitted_audio = True
             if not self._is_current(generation):
@@ -227,7 +269,7 @@ class GeminiSpeechService(QObject):
             if len(pending_audio) >= 2:
                 usable_bytes = len(pending_audio) - (len(pending_audio) % 2)
                 raw_audio = bytes(pending_audio[:usable_bytes])
-                self._emit_audio(raw_audio, generation)
+                self._emit_audio(raw_audio, generation, turn_id)
                 emitted_frames += len(raw_audio) // 2
                 emitted_audio = True
             if not emitted_audio:
@@ -237,7 +279,7 @@ class GeminiSpeechService(QObject):
             self.usage_changed.emit(
                 self._estimate_cost(text, emitted_frames / TTS_SAMPLE_RATE)
             )
-            self.speech_completed.emit()
+            self.speech_completed.emit(turn_id, generation)
         except SpeechGenerationError:
             raise
         except Exception as error:
@@ -262,11 +304,21 @@ class GeminiSpeechService(QObject):
                         operation="speech",
                     )
 
-    def _emit_audio(self, raw_audio: bytes, generation: int) -> None:
+    def _emit_audio(
+        self,
+        raw_audio: bytes,
+        generation: int,
+        turn_id: int,
+    ) -> None:
         if not self._is_current(generation):
             return
         samples = np.frombuffer(raw_audio, dtype="<i2").astype(np.float32) / 32768
-        self.audio_chunk_ready.emit(samples, TTS_SAMPLE_RATE)
+        self.audio_chunk_ready.emit(
+            samples,
+            TTS_SAMPLE_RATE,
+            turn_id,
+            generation,
+        )
 
     def _is_current(self, generation: int) -> bool:
         with self._lock:
@@ -291,7 +343,12 @@ class GeminiSpeechService(QObject):
             f"${estimated_cost:.6f} paid-tier usage"
         )
 
-    def _complete(self, future: Future[None], generation: int) -> None:
+    def _complete(
+        self,
+        future: Future[None],
+        generation: int,
+        turn_id: int,
+    ) -> None:
         if self._diagnostics is not None:
             self._diagnostics.task_delta("speech_generation", -1)
         try:
@@ -303,5 +360,6 @@ class GeminiSpeechService(QObject):
         with self._lock:
             if self._closed or generation != self._generation:
                 return
+            self._future = None
         if error_message:
-            self.error_occurred.emit(error_message)
+            self.error_occurred.emit(error_message, turn_id, generation)

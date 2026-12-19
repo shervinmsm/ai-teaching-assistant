@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import QApplication, QScrollArea
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import QApplication, QScrollArea
 from ai.assistant import AssistantReply
 from ai.context import AssistantReference
 from audio.transcription import TranscriptSegment
+from audio.wake_word import VoiceInteractionState
 from knowledge.indexer import DocumentChunk, VisionProgress
 from knowledge.search import SearchMatch
 from interface.window import MainWindow
@@ -187,6 +189,150 @@ class MainWindowLayoutTests(unittest.TestCase):
             self.assertFalse(window._transcription_stream_active)
             self.assertFalse(window.transcription_service._capture_active)
             self.assertEqual(window.listen_button.text(), "Start listening")
+        finally:
+            window.close()
+
+    def test_new_voice_turn_cancels_the_previous_turn(self) -> None:
+        window = self._create_window()
+        try:
+            window._voice_interaction_enabled = True
+            window._voice_turn_active = True
+            window._active_voice_turn_id = 4
+            window._latest_voice_turn_id = 4
+            with (
+                patch.object(window.transcription_service, "cancel_question_transcription") as cancel_transcription,
+                patch.object(window.assistant_service, "cancel_pending") as cancel_assistant,
+                patch.object(window.speech_service, "cancel") as cancel_speech,
+            ):
+                window._voice_question_started(5)
+
+            cancel_transcription.assert_called_once()
+            cancel_assistant.assert_called_once()
+            cancel_speech.assert_called_once()
+            self.assertTrue(window._voice_turn_active)
+            self.assertEqual(window._active_voice_turn_id, 5)
+        finally:
+            window.close()
+
+    def test_stale_voice_answer_and_speech_events_are_discarded(self) -> None:
+        window = self._create_window()
+        try:
+            window._voice_interaction_enabled = True
+            window._voice_turn_active = True
+            window._active_voice_turn_id = 8
+            window._latest_voice_turn_id = 8
+            window._active_speech_generation = 3
+            original_text = window.assistant_conversation_view.toPlainText()
+            with patch.object(window.speech_service, "speak") as speak:
+                window._assistant_answer_ready(
+                    AssistantReply(
+                        question="Old question",
+                        answer="Stale answer",
+                        references=(),
+                        request_id=7,
+                    )
+                )
+            speak.assert_not_called()
+            self.assertEqual(
+                window.assistant_conversation_view.toPlainText(),
+                original_text,
+            )
+
+            with patch.object(window.audio_manager, "queue_audio") as queue_audio:
+                window._speech_audio_chunk_ready(
+                    np.ones(8, dtype=np.float32),
+                    24_000,
+                    7,
+                    2,
+                )
+            queue_audio.assert_not_called()
+            window._speech_failed("Stale speech error", 7, 2)
+            self.assertTrue(window._voice_turn_active)
+            self.assertEqual(window._active_voice_turn_id, 8)
+            with patch.object(window.speech_service, "speak", return_value=True) as speak:
+                window._assistant_answer_ready(
+                    AssistantReply(
+                        question="Current question",
+                        answer="Current answer",
+                        references=(),
+                        request_id=8,
+                    )
+                )
+            speak.assert_called_once()
+            self.assertEqual(speak.call_args.kwargs["turn_id"], 8)
+            self.assertIn(
+                "Current answer",
+                window.assistant_conversation_view.toPlainText(),
+            )
+        finally:
+            window.close()
+
+    def test_voice_turn_completion_and_cancellation_resume_wake_listening(self) -> None:
+        window = self._create_window()
+        try:
+            window._voice_interaction_enabled = True
+            window._voice_turn_active = True
+            window._active_voice_turn_id = 11
+            with patch.object(
+                window.wake_word_service,
+                "return_to_wake_listening",
+            ) as resume_wake:
+                window._finish_voice_turn(
+                    VoiceInteractionState.WAKE_WORD_LISTENING,
+                    "Answer finished.",
+                )
+            resume_wake.assert_called_once_with(11)
+
+            window._voice_turn_active = True
+            window._active_voice_turn_id = 12
+            scheduled_callbacks: list[object] = []
+
+            def capture_callback(delay: int, callback: object) -> None:
+                del delay
+                scheduled_callbacks.append(callback)
+
+            with (
+                patch(
+                    "interface.window.QTimer.singleShot",
+                    side_effect=capture_callback,
+                ),
+                patch.object(
+                    window.wake_word_service,
+                    "return_to_wake_listening",
+                ) as resume_wake,
+            ):
+                window._finish_voice_turn(
+                    VoiceInteractionState.ERROR,
+                    "Transient failure.",
+                )
+                self.assertEqual(len(scheduled_callbacks), 1)
+                callback = scheduled_callbacks[0]
+                assert callable(callback)
+                callback()
+            resume_wake.assert_called_once_with(12)
+
+            window._voice_turn_active = True
+            window._active_voice_turn_id = 13
+            with (
+                patch.object(
+                    window.transcription_service,
+                    "cancel_question_transcription",
+                ) as cancel_transcription,
+                patch.object(
+                    window.assistant_service,
+                    "cancel_pending",
+                ) as cancel_assistant,
+                patch.object(window.speech_service, "cancel") as cancel_speech,
+                patch.object(
+                    window.wake_word_service,
+                    "return_to_wake_listening",
+                ) as resume_wake,
+            ):
+                window._stop_voice_response()
+            cancel_transcription.assert_called_once()
+            cancel_assistant.assert_called_once()
+            cancel_speech.assert_called_once()
+            resume_wake.assert_called_once_with(13)
         finally:
             window.close()
 

@@ -39,6 +39,7 @@ class AssistantReply:
     question: str
     answer: str
     references: tuple[AssistantReference, ...]
+    request_id: int | None = None
 
 
 class _AnswerGenerator(Protocol):
@@ -51,6 +52,7 @@ class AssistantService(QObject):
     pending_changed = Signal(bool)
     answer_ready = Signal(object)
     error_occurred = Signal(str)
+    request_error = Signal(str, int)
     conversation_cleared = Signal()
 
     def __init__(
@@ -71,6 +73,7 @@ class AssistantService(QObject):
         self._history: list[ConversationMessage] = []
         self._generation = 0
         self._pending = False
+        self._pending_future: Future[AssistantReply] | None = None
         self._closed = False
 
     def ask(
@@ -79,6 +82,7 @@ class AssistantService(QObject):
         transcript: Iterable[TranscriptSegment],
         response_language: str = DEFAULT_LANGUAGE,
         response_style: str = DEFAULT_RESPONSE_STYLE,
+        request_id: int | None = None,
     ) -> bool:
         normalized_question = question.strip()
         if not normalized_question:
@@ -117,6 +121,7 @@ class AssistantService(QObject):
                 history,
                 response_language,
                 response_style,
+                request_id,
             )
         except RuntimeError as error:
             with self._lock:
@@ -124,6 +129,12 @@ class AssistantService(QObject):
             self.pending_changed.emit(False)
             self.error_occurred.emit(f"Could not start the assistant: {error}")
             return False
+        with self._lock:
+            accepted = generation == self._generation and not self._closed
+            if accepted:
+                self._pending_future = future
+        if not accepted:
+            future.cancel()
         if self._diagnostics is not None:
             self._diagnostics.task_delta("assistant_request", 1)
         future.add_done_callback(
@@ -131,6 +142,7 @@ class AssistantService(QObject):
                 completed,
                 generation,
                 normalized_question,
+                request_id,
             )
         )
         return True
@@ -140,6 +152,10 @@ class AssistantService(QObject):
             self._generation += 1
             self._history.clear()
             self._pending = False
+            future = self._pending_future
+            self._pending_future = None
+        if future is not None:
+            future.cancel()
         self.pending_changed.emit(False)
         self.conversation_cleared.emit()
 
@@ -150,6 +166,10 @@ class AssistantService(QObject):
                 return
             self._generation += 1
             self._pending = False
+            future = self._pending_future
+            self._pending_future = None
+        if future is not None:
+            future.cancel()
         self.pending_changed.emit(False)
 
     def shutdown(self) -> None:
@@ -157,6 +177,10 @@ class AssistantService(QObject):
             self._closed = True
             self._generation += 1
             self._pending = False
+            future = self._pending_future
+            self._pending_future = None
+        if future is not None:
+            future.cancel()
         self._executor.shutdown(wait=False, cancel_futures=True)
 
     def _answer_question(
@@ -166,6 +190,7 @@ class AssistantService(QObject):
         history: tuple[ConversationMessage, ...],
         response_language: str,
         response_style: str,
+        request_id: int | None,
     ) -> AssistantReply:
         transcript_query = " ".join(
             segment.text for segment in transcript[-3:] if segment.text.strip()
@@ -208,6 +233,7 @@ class AssistantService(QObject):
             question=question,
             answer=safe_answer,
             references=cited_references,
+            request_id=request_id,
         )
 
     def _complete_request(
@@ -215,6 +241,7 @@ class AssistantService(QObject):
         future: Future[AssistantReply],
         generation: int,
         question: str,
+        request_id: int | None,
     ) -> None:
         if self._diagnostics is not None:
             self._diagnostics.task_delta("assistant_request", -1)
@@ -232,6 +259,7 @@ class AssistantService(QObject):
             if self._closed or generation != self._generation:
                 return
             self._pending = False
+            self._pending_future = None
             if reply is not None:
                 self._history.extend(
                     (
@@ -250,6 +278,8 @@ class AssistantService(QObject):
             self.answer_ready.emit(reply)
         elif error_message:
             self.error_occurred.emit(error_message)
+            if request_id is not None:
+                self.request_error.emit(error_message, request_id)
 
 
 def _resolve_citations(
