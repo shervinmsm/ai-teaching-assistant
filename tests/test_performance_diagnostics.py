@@ -104,6 +104,35 @@ class PerformanceDiagnosticsTests(unittest.TestCase):
             finally:
                 diagnostics.close()
 
+    def test_records_assistant_stream_first_chunk_chunks_and_characters(self) -> None:
+        with TemporaryDirectory() as temporary:
+            diagnostics = PerformanceDiagnostics(
+                Path(temporary) / "performance.log",
+                enabled=True,
+            )
+            try:
+                diagnostics.record_assistant_stream(
+                    first_chunk_ms=125.5,
+                    chunk_count=3,
+                    character_count=42,
+                )
+
+                snapshot = diagnostics.snapshot()
+                self.assertEqual(
+                    snapshot["values"]["gemini_assistant_first_chunk_ms"],
+                    125.5,
+                )
+                self.assertEqual(
+                    snapshot["values"]["gemini_assistant_chunk_count"],
+                    3.0,
+                )
+                self.assertEqual(
+                    snapshot["values"]["gemini_assistant_response_characters"],
+                    42.0,
+                )
+            finally:
+                diagnostics.close()
+
 
 if __name__ == "__main__":
     unittest.main()

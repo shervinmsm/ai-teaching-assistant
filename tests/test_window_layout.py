@@ -518,6 +518,57 @@ class MainWindowLayoutTests(unittest.TestCase):
         finally:
             window.close()
 
+    def test_assistant_streams_chunks_then_replaces_with_resolved_answer(self) -> None:
+        window = self._create_window()
+        try:
+            window._assistant_stream_started(None, 91)
+            window._assistant_answer_chunk_ready(
+                "Cells use nutrients ",
+                None,
+                91,
+            )
+            window._assistant_answer_chunk_ready(
+                "for energy [S1].",
+                None,
+                91,
+            )
+
+            conversation = window.assistant_conversation_view.toPlainText()
+            self.assertIn(
+                "Gemini: Cells use nutrients for energy [S1].",
+                conversation,
+            )
+            self.assertNotIn("Gemini: Cells use nutrients for energy [1].", conversation)
+
+            window._assistant_answer_chunk_ready("Stale", None, 90)
+            self.assertNotIn("Stale", conversation)
+
+            window._assistant_answer_ready(
+                AssistantReply(
+                    question="Explain cellular energy.",
+                    answer="Cells use nutrients for energy [1].",
+                    references=(
+                        AssistantReference(
+                            "S1",
+                            "biology.pdf",
+                            8,
+                            "Cellular Energy",
+                            "Cells convert nutrients into energy.",
+                        ),
+                    ),
+                    generation=91,
+                )
+            )
+            conversation = window.assistant_conversation_view.toPlainText()
+            self.assertIn(
+                "Gemini: Cells use nutrients for energy [1].",
+                conversation,
+            )
+            self.assertNotIn("[S1]", conversation)
+            self.assertIn("biology.pdf · Page 8 · Cellular Energy", conversation)
+        finally:
+            window.close()
+
 
 if __name__ == "__main__":
     unittest.main()

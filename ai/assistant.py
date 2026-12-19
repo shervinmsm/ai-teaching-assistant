@@ -40,10 +40,15 @@ class AssistantReply:
     answer: str
     references: tuple[AssistantReference, ...]
     request_id: int | None = None
+    generation: int | None = None
 
 
 class _AnswerGenerator(Protocol):
-    def generate(self, prompt: str) -> str: ...
+    def generate_stream(self, prompt: str) -> Iterable[str]: ...
+
+
+class _AssistantRequestCancelled(RuntimeError):
+    pass
 
 
 class AssistantService(QObject):
@@ -51,8 +56,10 @@ class AssistantService(QObject):
 
     pending_changed = Signal(bool)
     answer_ready = Signal(object)
+    answer_stream_started = Signal(object, int)
+    answer_chunk_ready = Signal(str, object, int)
     error_occurred = Signal(str)
-    request_error = Signal(str, int)
+    request_error = Signal(str, int, int)
     conversation_cleared = Signal()
 
     def __init__(
@@ -122,6 +129,7 @@ class AssistantService(QObject):
                 response_language,
                 response_style,
                 request_id,
+                generation,
             )
         except RuntimeError as error:
             with self._lock:
@@ -191,6 +199,7 @@ class AssistantService(QObject):
         response_language: str,
         response_style: str,
         request_id: int | None,
+        generation: int,
     ) -> AssistantReply:
         transcript_query = " ".join(
             segment.text for segment in transcript[-3:] if segment.text.strip()
@@ -217,13 +226,42 @@ class AssistantService(QObject):
             max_conversation_messages=ASSISTANT_MAX_CONVERSATION_TURNS * 2,
         )
         request_started = monotonic()
+        answer_parts: list[str] = []
+        chunk_count = 0
+        character_count = 0
+        first_chunk_ms: float | None = None
         try:
-            answer = self._answer_generator.generate(context.prompt)
+            if not self._is_current(generation):
+                raise _AssistantRequestCancelled()
+            self.answer_stream_started.emit(request_id, generation)
+            for chunk in self._answer_generator.generate_stream(context.prompt):
+                if not self._is_current(generation):
+                    raise _AssistantRequestCancelled()
+                if not chunk:
+                    continue
+                if first_chunk_ms is None:
+                    first_chunk_ms = (monotonic() - request_started) * 1_000
+                answer_parts.append(chunk)
+                chunk_count += 1
+                character_count += len(chunk)
+                self.answer_chunk_ready.emit(chunk, request_id, generation)
+            if not self._is_current(generation):
+                raise _AssistantRequestCancelled()
+            answer = "".join(answer_parts)
+            if not answer.strip():
+                raise GeminiAssistantError(
+                    "Gemini returned an empty answer. Please rephrase your question and try again."
+                )
         finally:
             if self._diagnostics is not None:
                 self._diagnostics.record_gemini_request(
                     (monotonic() - request_started) * 1_000,
                     operation="assistant",
+                )
+                self._diagnostics.record_assistant_stream(
+                    first_chunk_ms=first_chunk_ms,
+                    chunk_count=chunk_count,
+                    character_count=character_count,
                 )
         safe_answer, cited_references = _resolve_citations(
             answer,
@@ -234,7 +272,12 @@ class AssistantService(QObject):
             answer=safe_answer,
             references=cited_references,
             request_id=request_id,
+            generation=generation,
         )
+
+    def _is_current(self, generation: int) -> bool:
+        with self._lock:
+            return not self._closed and generation == self._generation
 
     def _complete_request(
         self,
@@ -248,6 +291,8 @@ class AssistantService(QObject):
         try:
             reply = future.result()
             error_message = ""
+        except _AssistantRequestCancelled:
+            return
         except GeminiAssistantError as error:
             reply = None
             error_message = str(error)
@@ -279,7 +324,7 @@ class AssistantService(QObject):
         elif error_message:
             self.error_occurred.emit(error_message)
             if request_id is not None:
-                self.request_error.emit(error_message, request_id)
+                self.request_error.emit(error_message, request_id, generation)
 
 
 def _resolve_citations(

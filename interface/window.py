@@ -160,6 +160,10 @@ class MainWindow(QMainWindow):
         self._speech_playback_seen = False
         self._voice_resume_transcription = False
         self._speech_completion_deadline = 0.0
+        self._active_assistant_generation: int | None = None
+        self._active_assistant_request_id: int | None = None
+        self._assistant_stream_start: int | None = None
+        self._assistant_stream_end: int | None = None
         self._voice_state = VoiceInteractionState.IDLE
         self._last_ui_update_count = 0
         self._last_ui_sample_at = monotonic()
@@ -559,13 +563,19 @@ class MainWindow(QMainWindow):
         self.assistant_service.pending_changed.connect(
             self._assistant_pending_changed
         )
+        self.assistant_service.answer_stream_started.connect(
+            self._assistant_stream_started
+        )
+        self.assistant_service.answer_chunk_ready.connect(
+            self._assistant_answer_chunk_ready
+        )
         self.assistant_service.answer_ready.connect(self._assistant_answer_ready)
         self.assistant_service.error_occurred.connect(self._assistant_error)
         self.assistant_service.request_error.connect(
             self._voice_assistant_failed
         )
         self.assistant_service.conversation_cleared.connect(
-            self.assistant_conversation_view.clear
+            self._assistant_conversation_cleared
         )
         self.speech_service = GeminiSpeechService(
             diagnostics=self.performance_diagnostics
@@ -1930,6 +1940,9 @@ class MainWindow(QMainWindow):
         )
         self.performance_labels["gemini"].setText(
             f"Answer {metric('gemini_assistant_request_ms') / 1_000:.2f} s · "
+            f"first text {metric('gemini_assistant_first_chunk_ms'):.0f} ms · "
+            f"{int(values.get('gemini_assistant_chunk_count', 0))} chunk(s) · "
+            f"{int(values.get('gemini_assistant_response_characters', 0))} chars · "
             f"question {metric('gemini_transcription_request_ms') / 1_000:.2f} s · "
             f"speech {metric('gemini_speech_request_ms') / 1_000:.2f} s · "
             f"vision {metric('gemini_vision_request_ms') / 1_000:.2f} s · "
@@ -2019,6 +2032,117 @@ class MainWindow(QMainWindow):
             and bool(self.assistant_question_input.toPlainText().strip())
         )
 
+    def _assistant_stream_started(
+        self,
+        request_id: int | None,
+        generation: int,
+    ) -> None:
+        if (
+            request_id is not None
+            and (
+                not self._voice_turn_active
+                or request_id != self._active_voice_turn_id
+            )
+        ):
+            return
+        self._active_assistant_generation = generation
+        self._active_assistant_request_id = request_id
+        self._assistant_stream_start = None
+        self._assistant_stream_end = None
+
+    def _assistant_answer_chunk_ready(
+        self,
+        chunk: str,
+        request_id: int | None,
+        generation: int,
+    ) -> None:
+        if (
+            generation != self._active_assistant_generation
+            or request_id != self._active_assistant_request_id
+            or not chunk
+        ):
+            return
+        if (
+            request_id is not None
+            and (
+                not self._voice_turn_active
+                or request_id != self._active_voice_turn_id
+            )
+        ):
+            return
+        if self._assistant_stream_start is None:
+            self._begin_assistant_stream(chunk)
+        else:
+            self._append_assistant_stream_chunk(chunk)
+
+    def _begin_assistant_stream(self, chunk: str) -> None:
+        cursor = self.assistant_conversation_view.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        if not self.assistant_conversation_view.document().isEmpty():
+            cursor.insertBlock()
+        block_format = QTextBlockFormat()
+        block_format.setLayoutDirection(
+            Qt.LayoutDirection.RightToLeft
+            if self._contains_persian(chunk)
+            else Qt.LayoutDirection.LeftToRight
+        )
+        cursor.setBlockFormat(block_format)
+        self._assistant_stream_start = cursor.position()
+        cursor.insertText("Gemini: ")
+        cursor.insertText(chunk)
+        self._assistant_stream_end = cursor.position()
+        self.assistant_conversation_view.setTextCursor(cursor)
+
+    def _append_assistant_stream_chunk(self, chunk: str) -> None:
+        cursor = self.assistant_conversation_view.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.insertText(chunk)
+        self._assistant_stream_end = cursor.position()
+        self.assistant_conversation_view.setTextCursor(cursor)
+
+    def _replace_assistant_stream(self, answer: str) -> bool:
+        if (
+            self._assistant_stream_start is None
+            or self._assistant_stream_end is None
+        ):
+            return False
+        cursor = self.assistant_conversation_view.textCursor()
+        cursor.setPosition(self._assistant_stream_start)
+        cursor.setPosition(
+            self._assistant_stream_end,
+            QTextCursor.MoveMode.KeepAnchor,
+        )
+        cursor.removeSelectedText()
+        cursor.insertText(f"Gemini: {answer.strip()}")
+        self.assistant_conversation_view.setTextCursor(cursor)
+        self._clear_assistant_stream_state()
+        return True
+
+    def _clear_assistant_stream_state(self) -> None:
+        self._active_assistant_generation = None
+        self._active_assistant_request_id = None
+        self._assistant_stream_start = None
+        self._assistant_stream_end = None
+
+    def _discard_assistant_stream(self) -> None:
+        if (
+            self._assistant_stream_start is not None
+            and self._assistant_stream_end is not None
+        ):
+            cursor = self.assistant_conversation_view.textCursor()
+            cursor.setPosition(self._assistant_stream_start)
+            cursor.setPosition(
+                self._assistant_stream_end,
+                QTextCursor.MoveMode.KeepAnchor,
+            )
+            cursor.removeSelectedText()
+            self.assistant_conversation_view.setTextCursor(cursor)
+        self._clear_assistant_stream_state()
+
+    def _assistant_conversation_cleared(self) -> None:
+        self.assistant_conversation_view.clear()
+        self._clear_assistant_stream_state()
+
     def _assistant_answer_ready(self, result: object) -> None:
         if not isinstance(result, AssistantReply):
             self._assistant_error("Gemini returned an invalid answer.")
@@ -2028,7 +2152,14 @@ class MainWindow(QMainWindow):
             or result.request_id != self._active_voice_turn_id
         ):
             return
-        self._append_assistant_message("ClassroomAI", result.answer)
+        if (
+            result.generation is not None
+            and result.generation != self._active_assistant_generation
+        ):
+            return
+        if not self._replace_assistant_stream(result.answer):
+            self._append_assistant_message("ClassroomAI", result.answer)
+        self._clear_assistant_stream_state()
         if result.references:
             citations = "\n".join(
                 f"[{index}] {reference.citation}"
@@ -2057,18 +2188,26 @@ class MainWindow(QMainWindow):
             else:
                 self._active_speech_generation = self.speech_service.generation
 
-    def _voice_assistant_failed(self, message: str, request_id: int) -> None:
+    def _voice_assistant_failed(
+        self,
+        message: str,
+        request_id: int,
+        generation: int,
+    ) -> None:
         if (
             not self._voice_turn_active
             or request_id != self._active_voice_turn_id
+            or generation != self._active_assistant_generation
         ):
             return
+        self._discard_assistant_stream()
         self._append_assistant_message("Voice interaction", message)
         self._finish_voice_turn(VoiceInteractionState.ERROR, message)
 
     def _assistant_error(self, message: str) -> None:
         self.assistant_status_label.setText("Error")
         self.assistant_status_label.setToolTip(message)
+        self._discard_assistant_stream()
         self._append_assistant_message("Assistant error", message)
         self.assistant_send_button.setEnabled(
             bool(self.assistant_question_input.toPlainText().strip())
@@ -2099,6 +2238,15 @@ class MainWindow(QMainWindow):
         }.get(speaker, speaker)
         cursor.insertText(f"{label}: {message.strip()}")
         self.assistant_conversation_view.setTextCursor(cursor)
+
+    @staticmethod
+    def _contains_persian(text: str) -> bool:
+        return any(
+            "\u0600" <= character <= "\u06ff"
+            or "\u0750" <= character <= "\u077f"
+            or "\u08a0" <= character <= "\u08ff"
+            for character in text
+        )
 
     def _clear_conversation(self) -> None:
         self.transcription_service.clear_transcript()

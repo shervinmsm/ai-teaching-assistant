@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Event
 from time import monotonic, sleep
 import unittest
 from unittest.mock import Mock, patch
@@ -126,14 +127,19 @@ class GeminiAssistantTests(unittest.TestCase):
         from google.genai import types
 
         client = Mock()
-        client.models.generate_content.return_value = Mock(text="A concise answer.")
+        client.models.generate_content_stream.return_value = iter(
+            (
+                Mock(text="A "),
+                Mock(text="concise answer."),
+            )
+        )
         runtime = _GeminiRuntime(client=client, types=types)
         assistant = GeminiAssistant(client_factory=lambda: runtime)
 
         answer = assistant.generate("question context")
 
         self.assertEqual(answer, "A concise answer.")
-        request = client.models.generate_content.call_args.kwargs
+        request = client.models.generate_content_stream.call_args.kwargs
         self.assertEqual(request["model"], GEMINI_ASSISTANT_MODEL)
         self.assertEqual(request["contents"], "question context")
         self.assertEqual(request["config"].max_output_tokens, 1_200)
@@ -143,17 +149,39 @@ class GeminiAssistantTests(unittest.TestCase):
         from google.genai import types
 
         client = Mock()
-        client.models.generate_content.side_effect = RuntimeError(
+        client.models.generate_content_stream.side_effect = RuntimeError(
             "429 RESOURCE_EXHAUSTED"
         )
         runtime = _GeminiRuntime(client=client, types=types)
         with self.assertRaisesRegex(GeminiAssistantError, "quota limit"):
             GeminiAssistant(client_factory=lambda: runtime).generate("question")
 
-        client.models.generate_content.side_effect = None
-        client.models.generate_content.return_value = Mock(text="")
+        client.models.generate_content_stream.side_effect = None
+        client.models.generate_content_stream.return_value = iter(
+            (Mock(text=""),)
+        )
         with self.assertRaisesRegex(GeminiAssistantError, "empty answer"):
             GeminiAssistant(client_factory=lambda: runtime).generate("question")
+
+    def test_stream_failure_after_a_chunk_is_reported(self) -> None:
+        from google.genai import types
+
+        client = Mock()
+
+        def interrupted_stream() -> Iterator[object]:
+            yield Mock(text="Partial ")
+            raise RuntimeError("503 service unavailable")
+
+        client.models.generate_content_stream.return_value = interrupted_stream()
+        runtime = _GeminiRuntime(client=client, types=types)
+        chunks: list[str] = []
+        with self.assertRaisesRegex(GeminiAssistantError, "Could not reach Gemini"):
+            chunks.extend(
+                GeminiAssistant(client_factory=lambda: runtime).generate_stream(
+                    "question"
+                )
+            )
+        self.assertEqual(chunks, ["Partial "])
 
 
 class AssistantServiceTests(unittest.TestCase):
@@ -188,8 +216,19 @@ class AssistantServiceTests(unittest.TestCase):
             answer_generator=generator,
         )
         replies = []
+        chunks: list[str] = []
         errors: list[str] = []
+
+        def record_chunk(
+            chunk: str,
+            request_id: int | None,
+            generation: int,
+        ) -> None:
+            del request_id, generation
+            chunks.append(chunk)
+
         service.answer_ready.connect(replies.append)
+        service.answer_chunk_ready.connect(record_chunk)
         service.error_occurred.connect(errors.append)
         transcript = (
             TranscriptSegment(
@@ -209,6 +248,8 @@ class AssistantServiceTests(unittest.TestCase):
             )
             self.assertTrue(_wait_for(self.application, lambda: len(replies) == 1))
             self.assertEqual(replies[0].references[0].page_number, 8)
+            self.assertIn("[1]", replies[0].answer)
+            self.assertIn("[S1]", "".join(chunks))
             self.assertIn("[1]", replies[0].answer)
 
             self.assertTrue(
@@ -260,6 +301,42 @@ class AssistantServiceTests(unittest.TestCase):
         finally:
             service.shutdown()
 
+    def test_cancelled_stream_does_not_emit_a_stale_reply_or_error(self) -> None:
+        generator = _BlockingAnswerGenerator()
+
+        def find_passages(query: str, limit: int) -> tuple[SearchMatch, ...]:
+            del query, limit
+            return ()
+
+        service = AssistantService(
+            document_search=find_passages,
+            answer_generator=generator,
+        )
+        replies: list[object] = []
+        errors: list[str] = []
+        service.answer_ready.connect(replies.append)
+        service.error_occurred.connect(errors.append)
+        try:
+            self.assertTrue(service.ask("Question", ()))
+            self.assertTrue(generator.started.wait(timeout=2.0))
+            future = service._pending_future
+            assert future is not None
+            service.cancel_pending()
+            generator.release.set()
+            self.assertTrue(
+                _wait_for(
+                    self.application,
+                    future.done,
+                    timeout=2.0,
+                )
+            )
+            sleep(0.1)
+            self.assertEqual(replies, [])
+            self.assertEqual(errors, [])
+        finally:
+            generator.release.set()
+            service.shutdown()
+
 
 def _make_match(
     *,
@@ -301,9 +378,24 @@ class _FakeAnswerGenerator:
         self.answers = list(answers)
         self.prompts: list[str] = []
 
-    def generate(self, prompt: str) -> str:
+    def generate_stream(self, prompt: str) -> Iterator[str]:
         self.prompts.append(prompt)
-        return self.answers.pop(0)
+        answer = self.answers.pop(0)
+        midpoint = len(answer) // 2
+        yield answer[:midpoint]
+        yield answer[midpoint:]
+
+
+class _BlockingAnswerGenerator:
+    def __init__(self) -> None:
+        self.started = Event()
+        self.release = Event()
+
+    def generate_stream(self, prompt: str) -> Iterator[str]:
+        del prompt
+        self.started.set()
+        self.release.wait(timeout=2.0)
+        yield "Stale answer"
 
 
 if __name__ == "__main__":

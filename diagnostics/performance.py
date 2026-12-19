@@ -184,6 +184,24 @@ class PerformanceDiagnostics:
         self.record("gemini_request_ms", duration_ms)
         self.record(f"gemini_{operation}_request_ms", duration_ms)
 
+    def record_assistant_stream(
+        self,
+        *,
+        first_chunk_ms: float | None,
+        chunk_count: int,
+        character_count: int,
+    ) -> None:
+        if first_chunk_ms is not None:
+            self.record(
+                "gemini_assistant_first_chunk_ms",
+                first_chunk_ms,
+            )
+        self.record("gemini_assistant_chunk_count", float(chunk_count))
+        self.record(
+            "gemini_assistant_response_characters",
+            float(character_count),
+        )
+
     def record_document_search(self, duration_ms: float) -> None:
         self.record("document_search_ms", duration_ms)
 
