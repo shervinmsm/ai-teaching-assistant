@@ -508,6 +508,37 @@ class AssistantServiceTests(unittest.TestCase):
         finally:
             service.shutdown()
 
+    def test_pdf_context_can_be_disabled_without_searching(self) -> None:
+        generator = _FakeAnswerGenerator(["A direct answer."])
+
+        def fail_search(query: str, limit: int) -> tuple[SearchMatch, ...]:
+            del query, limit
+            raise AssertionError("PDF search should not run")
+
+        service = AssistantService(
+            document_search=fail_search,
+            answer_generator=generator,
+        )
+        replies: list[AssistantReply] = []
+        service.answer_ready.connect(replies.append)
+        try:
+            self.assertTrue(
+                service.ask(
+                    "What is 2 + 2?",
+                    (),
+                    pdf_reading_enabled=False,
+                )
+            )
+            self.assertTrue(_wait_for(self.application, lambda: bool(replies)))
+            self.assertEqual(replies[0].answer, "A direct answer.")
+            self.assertNotIn("RETRIEVED PDF PASSAGES", generator.prompts[0])
+            self.assertIn(
+                "CURRENT QUESTION:\nWhat is 2 + 2?",
+                generator.prompts[0],
+            )
+        finally:
+            service.shutdown()
+
     def test_cancelled_stream_does_not_emit_a_stale_reply_or_error(self) -> None:
         generator = _BlockingAnswerGenerator()
 

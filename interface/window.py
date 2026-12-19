@@ -318,6 +318,18 @@ class MainWindow(QMainWindow):
         self.assistant_send_button.setEnabled(False)
         self.assistant_send_button.clicked.connect(self._send_assistant_question)
         self.assistant_clear_button = self.clear_transcript_button
+        self.pdf_context_enabled_checkbox = QCheckBox(
+            "Use PDF passages in answers"
+        )
+        self.pdf_context_enabled_checkbox.setObjectName(
+            "pdfContextEnabledCheckbox"
+        )
+        self.pdf_context_enabled_checkbox.setChecked(True)
+        self.pdf_context_enabled_checkbox.setToolTip(
+            "When enabled, relevant local PDF passages are retrieved and "
+            "included in Gemini answers. Disable this to ask Gemini without "
+            "PDF context."
+        )
         self.wake_word_enabled_checkbox = QCheckBox(
             "Enable voice interaction (local wake phrase)"
         )
@@ -727,6 +739,10 @@ class MainWindow(QMainWindow):
         settings_form.setSpacing(10)
         settings_form.addRow("Language", self.language_combo)
         settings_form.addRow("Response style", self.response_style_combo)
+        settings_form.addRow(
+            "PDF context",
+            self.pdf_context_enabled_checkbox,
+        )
         settings_form.addRow("", self.socks5_proxy_checkbox)
         settings_form.addRow("SOCKS5 host", self.socks5_proxy_host_input)
         settings_form.addRow("SOCKS5 port", self.socks5_proxy_port_input)
@@ -849,7 +865,8 @@ class MainWindow(QMainWindow):
         phase_note = QLabel(
             "Microphone audio is streamed to Google's Gemini Live API for "
             "transcription. When you ask Gemini a question, recent transcript "
-            "segments and relevant local PDF passages are also sent. "
+            "segments are sent. Relevant local PDF passages are also sent when "
+            "PDF context is enabled. "
             "ClassroomAI does not save audio to disk."
         )
         phase_note.setWordWrap(True)
@@ -1417,6 +1434,9 @@ class MainWindow(QMainWindow):
             detect_transcript_language(normalized_question),
             self.response_style_combo.currentText(),
             request_id=turn_id,
+            pdf_reading_enabled=(
+                self.pdf_context_enabled_checkbox.isChecked()
+            ),
         )
         if not accepted:
             self._finish_voice_turn(
@@ -2015,6 +2035,9 @@ class MainWindow(QMainWindow):
             self.transcription_service.get_recent_transcript(),
             self.language_combo.currentText(),
             self.response_style_combo.currentText(),
+            pdf_reading_enabled=(
+                self.pdf_context_enabled_checkbox.isChecked()
+            ),
         )
         if not accepted:
             return

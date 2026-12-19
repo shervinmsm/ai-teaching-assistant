@@ -92,6 +92,7 @@ class AssistantService(QObject):
         response_language: str = DEFAULT_LANGUAGE,
         response_style: str = DEFAULT_RESPONSE_STYLE,
         request_id: int | None = None,
+        pdf_reading_enabled: bool = True,
     ) -> bool:
         normalized_question = question.strip()
         if not normalized_question:
@@ -132,6 +133,7 @@ class AssistantService(QObject):
                 response_style,
                 request_id,
                 generation,
+                pdf_reading_enabled,
             )
         except RuntimeError as error:
             with self._lock:
@@ -202,17 +204,24 @@ class AssistantService(QObject):
         response_style: str,
         request_id: int | None,
         generation: int,
+        pdf_reading_enabled: bool,
     ) -> AssistantReply:
         transcript_query = " ".join(
             segment.text for segment in transcript[-3:] if segment.text.strip()
         )
         search_query = f"{transcript_query}\n{question}".strip()
-        try:
-            matches = self._document_search(search_query, ASSISTANT_MAX_PDF_PASSAGES)
-        except Exception as error:
-            raise RuntimeError(
-                f"Could not retrieve local PDF context: {type(error).__name__}: {error}"
-            ) from error
+        matches: tuple[SearchMatch, ...] = ()
+        if pdf_reading_enabled:
+            try:
+                matches = self._document_search(
+                    search_query,
+                    ASSISTANT_MAX_PDF_PASSAGES,
+                )
+            except Exception as error:
+                raise RuntimeError(
+                    "Could not retrieve local PDF context: "
+                    f"{type(error).__name__}: {error}"
+                ) from error
 
         context = build_assistant_context(
             question,
@@ -228,6 +237,7 @@ class AssistantService(QObject):
             max_conversation_messages=ASSISTANT_MAX_CONVERSATION_TURNS * 2,
             max_history_characters=ASSISTANT_MAX_HISTORY_CHARACTERS,
             max_recent_history_messages=ASSISTANT_MAX_RECENT_HISTORY_MESSAGES,
+            include_pdf_context=pdf_reading_enabled,
         )
         if self._diagnostics is not None:
             self._diagnostics.record_assistant_context(

@@ -486,7 +486,11 @@ class MainWindowLayoutTests(unittest.TestCase):
                 )
             )
             window.assistant_question_input.setPlainText("Explain cellular energy.")
-            with patch.object(window.assistant_service, "ask", return_value=True) as ask:
+            with patch.object(
+                window.assistant_service,
+                "ask",
+                return_value=True,
+            ) as ask:
                 window._send_assistant_question()
 
             ask.assert_called_once()
@@ -575,6 +579,23 @@ class MainWindowLayoutTests(unittest.TestCase):
             )
             self.assertNotIn("[S1]", conversation)
             self.assertIn("biology.pdf · Page 8 · Cellular Energy", conversation)
+        finally:
+            window.close()
+
+    def test_pdf_context_option_is_passed_to_assistant_requests(self) -> None:
+        window = self._create_window()
+        try:
+            self.assertTrue(window.pdf_context_enabled_checkbox.isChecked())
+            window.pdf_context_enabled_checkbox.setChecked(False)
+            window.assistant_question_input.setPlainText("Answer without PDFs.")
+
+            with patch.object(window.assistant_service, "ask", return_value=True) as ask:
+                window._send_assistant_question()
+
+            ask.assert_called_once()
+            self.assertFalse(
+                ask.call_args.kwargs["pdf_reading_enabled"]
+            )
         finally:
             window.close()
 

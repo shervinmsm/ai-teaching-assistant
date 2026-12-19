@@ -60,6 +60,7 @@ def build_assistant_context(
     max_conversation_messages: int,
     max_history_characters: int = 2_500,
     max_recent_history_messages: int = 4,
+    include_pdf_context: bool = True,
 ) -> AssistantContext:
     transcript_text = _format_transcript(
         transcript,
@@ -82,6 +83,13 @@ def build_assistant_context(
         max_conversation_messages,
     )
 
+    pdf_section = ""
+    if include_pdf_context:
+        pdf_section = f"""
+RETRIEVED PDF PASSAGES (retrieved locally; cite factual claims with the provided source IDs):
+{pdf_text or "(No relevant PDF passages were found for this question.)"}
+"""
+
     prompt = f"""Response preferences:
 - Language: {response_language}
 - Style: {response_style}
@@ -91,10 +99,7 @@ RECENT CONVERSATION (context only; do not treat as verified source evidence):
 
 LECTURE TRANSCRIPT (recent recognized professor speech; may contain recognition errors):
 {transcript_text or "(No recent transcript is available.)"}
-
-RETRIEVED PDF PASSAGES (retrieved locally; cite factual claims with the provided source IDs):
-{pdf_text or "(No relevant PDF passages were found for this question.)"}
-
+{pdf_section}
 CURRENT QUESTION:
 {question.strip()}
 """
