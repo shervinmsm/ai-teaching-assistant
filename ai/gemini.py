@@ -10,13 +10,11 @@ from typing import Any, Callable
 
 from config import (
     ASSISTANT_MAX_OUTPUT_TOKENS,
+    ASSISTANT_REQUEST_TIMEOUT_MS,
     GEMINI_ASSISTANT_MODEL,
 )
 from ai.instructions import ASSISTANT_SYSTEM_INSTRUCTION
 from networking.gemini_proxy import ProxyConfigurationError, create_gemini_client
-
-ASSISTANT_REQUEST_TIMEOUT_MS = 45_000
-
 
 class GeminiAssistantError(RuntimeError):
     """A Gemini assistant request could not be completed."""

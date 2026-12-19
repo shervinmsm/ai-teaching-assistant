@@ -11,6 +11,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
+import re
 import threading
 from time import monotonic, time
 from typing import Any
@@ -60,6 +61,7 @@ class PerformanceDiagnostics:
         )
         self._counters: dict[str, int] = defaultdict(int)
         self._task_counts: dict[str, int] = defaultdict(int)
+        self._assistant_failure: dict[str, Any] | None = None
         self._memory_baseline_mb: float | None = None
         self._last_process_sample: tuple[float, float] | None = None
         self._logger = logging.getLogger(
@@ -90,6 +92,7 @@ class PerformanceDiagnostics:
                 self._samples.clear()
                 self._counters.clear()
                 self._task_counts.clear()
+                self._assistant_failure = None
     def record(self, name: str, value: float) -> None:
         with self._lock:
             if not self._enabled:
@@ -202,6 +205,33 @@ class PerformanceDiagnostics:
             float(character_count),
         )
 
+    def record_assistant_failure(
+        self,
+        error: Exception,
+        *,
+        duration_ms: float,
+        request_id: int | None,
+        sensitive_values: tuple[str, ...] = (),
+    ) -> None:
+        with self._lock:
+            if not self._enabled:
+                return
+            category = _assistant_failure_category(error)
+            self._record_locked(
+                "gemini_assistant_failure_duration_ms",
+                duration_ms,
+            )
+            self._counters[
+                f"gemini_assistant_failure_{category}"
+            ] += 1
+            self._assistant_failure = _assistant_failure_details(
+                error,
+                duration_ms=duration_ms,
+                request_id=request_id,
+                category=category,
+                sensitive_values=sensitive_values,
+            )
+
     def record_assistant_context(
         self,
         *,
@@ -257,6 +287,7 @@ class PerformanceDiagnostics:
             "values": values,
             "averages": averages,
             "counters": counters,
+            "assistant_failure": self._assistant_failure,
         }
 
     def close(self) -> None:
@@ -354,6 +385,101 @@ class PerformanceDiagnostics:
 
 def _has_input_overflow(status: object) -> bool:
     return bool(getattr(status, "input_overflow", False))
+
+
+def _assistant_failure_category(error: Exception) -> str:
+    for current in _exception_chain(error):
+        name = type(current).__name__.casefold()
+        message = str(current).casefold()
+        searchable = f"{name} {message}"
+        if (
+            "readtimeout" in searchable
+            or "read timeout" in searchable
+            or ("read" in searchable and "timeout" in searchable)
+        ):
+            return "read_timeout"
+        if "timeout" in searchable:
+            return "timeout"
+        if any(
+            token in searchable
+            for token in ("connection", "network", "dns", "proxy")
+        ):
+            return "connection"
+        if "apierror" in searchable or "status_code" in searchable:
+            return "api"
+    return "unknown"
+
+
+def _assistant_failure_details(
+    error: Exception,
+    *,
+    duration_ms: float,
+    request_id: int | None,
+    category: str,
+    sensitive_values: tuple[str, ...],
+) -> dict[str, Any]:
+    chain = []
+    for current in _exception_chain(error):
+        chain.append(
+            {
+                "type": (
+                    f"{type(current).__module__}.{type(current).__name__}"
+                ),
+                "message": _sanitize_diagnostic_text(
+                    str(current),
+                    sensitive_values,
+                ),
+            }
+        )
+    original = chain[-1] if chain else {}
+    return {
+        "duration_ms": duration_ms,
+        "request_id": request_id,
+        "category": category,
+        "original_exception_type": original.get("type"),
+        "original_exception_message": original.get("message"),
+        "cause_chain": chain,
+    }
+
+
+def _exception_chain(error: Exception) -> tuple[Exception, ...]:
+    chain: list[Exception] = []
+    seen: set[int] = set()
+    current: Exception | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        chain.append(current)
+        current = current.__cause__ or current.__context__
+    return tuple(chain)
+
+
+def _sanitize_diagnostic_text(
+    text: str,
+    sensitive_values: tuple[str, ...],
+) -> str:
+    sanitized = text
+    secret_values = [
+        os.environ.get("GEMINI_API_KEY", ""),
+        os.environ.get("GOOGLE_API_KEY", ""),
+        os.environ.get("GOOGLE_GENAI_API_KEY", ""),
+    ]
+    secret_values.extend(sensitive_values)
+    for secret in secret_values:
+        if secret:
+            sanitized = sanitized.replace(secret, "[redacted]")
+    sanitized = re.sub(
+        r"(?i)([\"']?authorization[\"']?\s*[:=]\s*)"
+        r"(?:bearer\s+)?[^,\s;}\"']+",
+        r"\1[redacted]",
+        sanitized,
+    )
+    sanitized = re.sub(
+        r"(?i)([\"']?(?:x-goog-api-key|api[_-]?key)[\"']?\s*[:=]\s*)"
+        r"[^,\s;&}\"']+",
+        r"\1[redacted]",
+        sanitized,
+    )
+    return sanitized
 
 
 def _working_set_mb() -> float:

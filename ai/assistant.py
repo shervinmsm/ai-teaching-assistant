@@ -264,6 +264,17 @@ class AssistantService(QObject):
                 raise GeminiAssistantError(
                     "Gemini returned an empty answer. Please rephrase your question and try again."
                 )
+        except _AssistantRequestCancelled:
+            raise
+        except Exception as error:
+            if self._diagnostics is not None:
+                self._diagnostics.record_assistant_failure(
+                    error,
+                    duration_ms=(monotonic() - request_started) * 1_000,
+                    request_id=request_id,
+                    sensitive_values=(context.prompt, question),
+                )
+            raise
         finally:
             if self._diagnostics is not None:
                 self._diagnostics.record_gemini_request(

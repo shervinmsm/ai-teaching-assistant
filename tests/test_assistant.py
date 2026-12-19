@@ -11,6 +11,7 @@ from time import monotonic, sleep
 import unittest
 from unittest.mock import Mock, patch
 
+import httpx2
 from PySide6.QtWidgets import QApplication
 
 from ai.assistant import AssistantService, _resolve_citations
@@ -27,6 +28,7 @@ from ai.gemini import (
 )
 from audio.transcription import TranscriptSegment
 from config import GEMINI_ASSISTANT_MODEL
+from config import ASSISTANT_REQUEST_TIMEOUT_MS
 from knowledge.indexer import DocumentChunk
 from knowledge.search import SearchMatch
 
@@ -224,6 +226,11 @@ class GeminiAssistantTests(unittest.TestCase):
             client_factory.call_args.kwargs["api_key"],
             "test-key-not-a-secret",
         )
+        self.assertEqual(
+            client_factory.call_args.kwargs["http_options"].timeout,
+            ASSISTANT_REQUEST_TIMEOUT_MS,
+        )
+        self.assertEqual(ASSISTANT_REQUEST_TIMEOUT_MS, 90_000)
         self.assertNotIn("test-key-not-a-secret", repr(runtime))
 
     def test_uses_official_genai_sdk_and_current_flash_model(self) -> None:
@@ -285,6 +292,28 @@ class GeminiAssistantTests(unittest.TestCase):
                 )
             )
         self.assertEqual(chunks, ["Partial "])
+
+    def test_read_timeout_preserves_original_exception_and_user_message(self) -> None:
+        from google.genai import types
+
+        client = Mock()
+        client.models.generate_content_stream.side_effect = httpx2.ReadTimeout(
+            "The read operation timed out"
+        )
+        runtime = _GeminiRuntime(client=client, types=types)
+
+        with self.assertRaises(GeminiAssistantError) as raised:
+            GeminiAssistant(client_factory=lambda: runtime).generate("question")
+
+        self.assertEqual(
+            str(raised.exception),
+            "Could not reach Gemini. Check your internet connection and try again.",
+        )
+        self.assertIsInstance(raised.exception.__cause__, httpx2.ReadTimeout)
+        self.assertEqual(
+            str(raised.exception.__cause__),
+            "The read operation timed out",
+        )
 
 
 class AssistantServiceTests(unittest.TestCase):

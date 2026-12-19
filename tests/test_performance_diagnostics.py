@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from queue import Queue
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import cast
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import sounddevice as sd
@@ -130,6 +132,64 @@ class PerformanceDiagnosticsTests(unittest.TestCase):
                     snapshot["values"]["gemini_assistant_response_characters"],
                     42.0,
                 )
+            finally:
+                diagnostics.close()
+
+    def test_records_sanitized_assistant_failure_diagnostics(self) -> None:
+        with TemporaryDirectory() as temporary:
+            diagnostics = PerformanceDiagnostics(
+                Path(temporary) / "performance.log",
+                enabled=True,
+            )
+            try:
+                cause = TimeoutError("The read operation timed out")
+                with patch.dict(
+                    os.environ,
+                    {"GEMINI_API_KEY": "environment-key"},
+                ):
+                    error = RuntimeError(
+                        "authorization=Bearer secret-token "
+                        "x-goog-api-key=secret-key "
+                        "GEMINI_API_KEY=environment-key "
+                        "sensitive user content"
+                    )
+                    error.__cause__ = cause
+                    diagnostics.record_assistant_failure(
+                        error,
+                        duration_ms=91_234.5,
+                        request_id=27,
+                        sensitive_values=("sensitive user content",),
+                    )
+
+                snapshot = diagnostics.snapshot()
+                failure = snapshot["assistant_failure"]
+                self.assertEqual(failure["duration_ms"], 91_234.5)
+                self.assertEqual(failure["request_id"], 27)
+                self.assertEqual(failure["category"], "read_timeout")
+                self.assertEqual(
+                    failure["original_exception_type"],
+                    "builtins.TimeoutError",
+                )
+                self.assertEqual(
+                    failure["original_exception_message"],
+                    "The read operation timed out",
+                )
+                self.assertEqual(
+                    [entry["type"] for entry in failure["cause_chain"]],
+                    [
+                        "builtins.RuntimeError",
+                        "builtins.TimeoutError",
+                    ],
+                )
+                self.assertEqual(
+                    snapshot["counters"]["gemini_assistant_failure_read_timeout"],
+                    1,
+                )
+                serialized = str(snapshot)
+                self.assertNotIn("secret-token", serialized)
+                self.assertNotIn("secret-key", serialized)
+                self.assertNotIn("environment-key", serialized)
+                self.assertNotIn("sensitive user content", serialized)
             finally:
                 diagnostics.close()
 
