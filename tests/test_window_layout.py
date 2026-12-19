@@ -30,8 +30,12 @@ from knowledge.indexer import DocumentChunk, VisionProgress
 from knowledge.search import SearchMatch
 from interface.window import MainWindow
 from interface.settings import (
+    APPLICATION_SETTINGS_KEYS,
+    ApplicationSettings,
     PDF_CONTEXT_ENABLED_KEY,
+    load_application_settings,
     load_pdf_context_enabled,
+    save_application_settings,
     save_pdf_context_enabled,
 )
 
@@ -44,12 +48,24 @@ class MainWindowLayoutTests(unittest.TestCase):
             application if isinstance(application, QApplication) else QApplication([])
         )
 
-    def _create_window(self) -> MainWindow:
+    def _create_window(
+        self,
+        application_settings: ApplicationSettings | None = None,
+    ) -> MainWindow:
         temporary_directory = tempfile.TemporaryDirectory()
         self.addCleanup(temporary_directory.cleanup)
+        save_settings_patcher = patch(
+            "interface.window.save_application_settings"
+        )
+        save_settings_patcher.start()
+        self.addCleanup(save_settings_patcher.stop)
         root = Path(temporary_directory.name)
         with (
             patch("interface.window.DOCUMENTS_DIRECTORY", root / "documents"),
+            patch(
+                "interface.window.load_application_settings",
+                return_value=application_settings or ApplicationSettings(),
+            ),
             patch(
                 "interface.window.load_pdf_context_enabled",
                 return_value=True,
@@ -84,6 +100,7 @@ class MainWindowLayoutTests(unittest.TestCase):
         window._active_speech_generation = generation
         window._speech_audio_duration_seconds = duration_seconds
         window._speech_playback_seen = True
+        window._speech_playback_completed = False
         window._playback_active = True
         window._voice_speaking = True
 
@@ -304,6 +321,7 @@ class MainWindowLayoutTests(unittest.TestCase):
             window._voice_turn_active = True
             window._active_voice_turn_id = 4
             window._latest_voice_turn_id = 4
+            window._speech_playback_completed = True
             with (
                 patch.object(window.transcription_service, "cancel_question_transcription") as cancel_transcription,
                 patch.object(window.assistant_service, "cancel_pending") as cancel_assistant,
@@ -316,6 +334,7 @@ class MainWindowLayoutTests(unittest.TestCase):
             cancel_speech.assert_called_once()
             self.assertTrue(window._voice_turn_active)
             self.assertEqual(window._active_voice_turn_id, 5)
+            self.assertFalse(window._speech_playback_completed)
         finally:
             window.close()
 
@@ -449,7 +468,7 @@ class MainWindowLayoutTests(unittest.TestCase):
             ):
                 window._speech_generation_completed(8, 3)
                 clock = 106.5
-                window._playback_active = False
+                window._speech_playback_completed = True
                 with (
                     patch.object(window.audio_manager, "stop_playback"),
                     patch.object(
@@ -464,6 +483,55 @@ class MainWindowLayoutTests(unittest.TestCase):
                 "Speech error",
                 window.assistant_conversation_view.toPlainText(),
             )
+        finally:
+            window.close()
+
+    def test_gui_does_not_finish_when_playback_becomes_temporarily_inactive(self) -> None:
+        window = self._create_window()
+        try:
+            self._prepare_speech_watchdog(window, duration_seconds=6.0)
+            clock = 100.0
+            with (
+                patch("interface.window.monotonic", side_effect=lambda: clock),
+                patch.object(window._speech_completion_timer, "start"),
+                patch.object(window, "_finish_voice_turn") as finish_turn,
+                patch.object(window.audio_manager, "end_audio_stream"),
+            ):
+                window._speech_generation_completed(8, 3)
+                window._playback_active = False
+                window._check_speech_playback_completion()
+
+            finish_turn.assert_not_called()
+            self.assertTrue(window._voice_turn_active)
+        finally:
+            window.close()
+
+    def test_explicit_playback_finished_completes_the_voice_turn(self) -> None:
+        window = self._create_window()
+        try:
+            self._prepare_speech_watchdog(window, duration_seconds=6.0)
+            window._speech_generation_finished = True
+            with (
+                patch.object(window._speech_completion_timer, "stop"),
+                patch.object(window, "_finish_voice_turn") as finish_turn,
+            ):
+                window._speech_playback_finished(8, 3)
+
+            finish_turn.assert_called_once()
+            self.assertTrue(window._speech_playback_completed)
+        finally:
+            window.close()
+
+    def test_stale_explicit_playback_finished_is_ignored(self) -> None:
+        window = self._create_window()
+        try:
+            self._prepare_speech_watchdog(window, duration_seconds=6.0)
+            window._speech_generation_finished = True
+            with patch.object(window, "_finish_voice_turn") as finish_turn:
+                window._speech_playback_finished(7, 2)
+
+            finish_turn.assert_not_called()
+            self.assertFalse(window._speech_playback_completed)
         finally:
             window.close()
 
@@ -855,6 +923,135 @@ class MainWindowLayoutTests(unittest.TestCase):
             PDF_CONTEXT_ENABLED_KEY,
             False,
         )
+
+    def test_application_settings_load_and_save_with_qsettings(self) -> None:
+        values = {
+            APPLICATION_SETTINGS_KEYS["input_device_index"]: 3,
+            APPLICATION_SETTINGS_KEYS["output_device_index"]: 7,
+            APPLICATION_SETTINGS_KEYS["diagnostics_enabled"]: False,
+            APPLICATION_SETTINGS_KEYS["wake_word_enabled"]: False,
+            APPLICATION_SETTINGS_KEYS["question_silence_timeout_seconds"]: 2.4,
+            APPLICATION_SETTINGS_KEYS["tts_voice"]: "Puck",
+            APPLICATION_SETTINGS_KEYS["tts_speed"]: 1.25,
+            APPLICATION_SETTINGS_KEYS["tts_volume"]: 65,
+            APPLICATION_SETTINGS_KEYS["voice_interruption_enabled"]: False,
+            APPLICATION_SETTINGS_KEYS["language"]: "Persian (فارسی)",
+            APPLICATION_SETTINGS_KEYS["response_style"]: "Balanced",
+        }
+        store = Mock()
+        store.value.side_effect = (
+            lambda key, default, type=None: values.get(key, default)
+        )
+        store.status.return_value = QSettings.Status.NoError
+
+        class FakeQSettings:
+            Status = QSettings.Status
+
+            def __new__(cls, organization: str, application: str) -> Mock:
+                del cls, organization, application
+                return store
+
+        with patch("interface.settings.QSettings", FakeQSettings):
+            loaded = load_application_settings()
+            save_application_settings(loaded)
+
+        self.assertEqual(loaded.input_device_index, 3)
+        self.assertEqual(loaded.output_device_index, 7)
+        self.assertFalse(loaded.diagnostics_enabled)
+        self.assertFalse(loaded.wake_word_enabled)
+        self.assertEqual(loaded.question_silence_timeout_seconds, 2.4)
+        self.assertEqual(loaded.tts_voice, "Puck")
+        self.assertEqual(loaded.tts_speed, 1.25)
+        self.assertEqual(loaded.tts_volume, 65)
+        self.assertFalse(loaded.voice_interruption_enabled)
+        self.assertEqual(loaded.language, "Persian (فارسی)")
+        self.assertEqual(loaded.response_style, "Balanced")
+        for key, value in values.items():
+            store.setValue.assert_any_call(key, value)
+
+    def test_application_settings_are_saved_on_close(self) -> None:
+        window = self._create_window()
+        closed = False
+        try:
+            window.input_device_combo.addItem("Fake input", 11)
+            window.input_device_combo.setCurrentIndex(
+                window.input_device_combo.count() - 1
+            )
+            window.output_device_combo.addItem("Fake output", 12)
+            window.output_device_combo.setCurrentIndex(
+                window.output_device_combo.count() - 1
+            )
+            window.performance_diagnostics_checkbox.setChecked(False)
+            window.wake_word_enabled_checkbox.setChecked(False)
+            window.question_silence_timeout_spinbox.setValue(2.4)
+            window.tts_voice_combo.setCurrentText("Puck")
+            window.tts_speed_spinbox.setValue(1.25)
+            window.tts_volume_slider.setValue(65)
+            window.voice_interruption_checkbox.setChecked(False)
+            window.language_combo.setCurrentText("Persian (فارسی)")
+            window.response_style_combo.setCurrentText("Balanced")
+
+            with patch(
+                "interface.window.save_application_settings"
+            ) as save_settings:
+                window.close()
+            closed = True
+
+            settings = save_settings.call_args.args[0]
+            self.assertEqual(settings.input_device_index, 11)
+            self.assertEqual(settings.output_device_index, 12)
+            self.assertFalse(settings.diagnostics_enabled)
+            self.assertFalse(settings.wake_word_enabled)
+            self.assertEqual(settings.question_silence_timeout_seconds, 2.4)
+            self.assertEqual(settings.tts_voice, "Puck")
+            self.assertEqual(settings.tts_speed, 1.25)
+            self.assertEqual(settings.tts_volume, 65)
+            self.assertFalse(settings.voice_interruption_enabled)
+            self.assertEqual(settings.language, "Persian (فارسی)")
+            self.assertEqual(settings.response_style, "Balanced")
+        finally:
+            if not closed:
+                window.close()
+
+    def test_application_settings_are_applied_to_the_interface(self) -> None:
+        window = self._create_window(
+            ApplicationSettings(
+                diagnostics_enabled=False,
+                wake_word_enabled=False,
+                question_silence_timeout_seconds=2.4,
+                tts_voice="Puck",
+                tts_speed=1.25,
+                tts_volume=65,
+                voice_interruption_enabled=False,
+                language="Persian (فارسی)",
+                response_style="Balanced",
+            )
+        )
+        try:
+            self.assertFalse(
+                window.performance_diagnostics_checkbox.isChecked()
+            )
+            self.assertFalse(window.wake_word_enabled_checkbox.isChecked())
+            self.assertEqual(
+                window.question_silence_timeout_spinbox.value(),
+                2.4,
+            )
+            self.assertEqual(window.tts_voice_combo.currentText(), "Puck")
+            self.assertEqual(window.tts_speed_spinbox.value(), 1.25)
+            self.assertEqual(window.tts_volume_slider.value(), 65)
+            self.assertFalse(
+                window.voice_interruption_checkbox.isChecked()
+            )
+            self.assertEqual(
+                window.language_combo.currentText(),
+                "Persian (فارسی)",
+            )
+            self.assertEqual(
+                window.response_style_combo.currentText(),
+                "Balanced",
+            )
+        finally:
+            window.close()
 
 
 if __name__ == "__main__":

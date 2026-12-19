@@ -37,6 +37,7 @@ class AudioPlayback:
         self._is_playing = False
         self._current_chunk: np.ndarray | None = None
         self._current_offset = 0
+        self._stream_ended = False
 
     @property
     def is_playing(self) -> bool:
@@ -76,6 +77,8 @@ class AudioPlayback:
             stream.close()
             raise
         self._stream = stream
+        with self._state_lock:
+            self._stream_ended = False
 
     def queue_audio(self, samples: np.ndarray, sample_rate: int) -> bool:
         """Queue a mono chunk, resampling it to the output device rate."""
@@ -104,6 +107,8 @@ class AudioPlayback:
         chunk = np.clip(chunk, -1.0, 1.0)
         queue_full = False
         with self._state_lock:
+            if self._stream_ended:
+                raise ValueError("Audio stream has already ended.")
             try:
                 self._chunks.put_nowait(chunk)
             except Full:
@@ -115,6 +120,21 @@ class AudioPlayback:
                 self._on_error("Playback queue is full; the audio chunk was dropped.")
             return False
         return True
+
+    def end_audio_stream(self) -> None:
+        """Mark the producer complete without blocking the audio callback."""
+        notify_finished = False
+        with self._state_lock:
+            self._stream_ended = True
+            if (
+                self._is_playing
+                and self._current_chunk is None
+                and self._chunks.empty()
+            ):
+                self._is_playing = False
+                notify_finished = True
+        if notify_finished and self._on_finished is not None:
+            self._on_finished()
 
     def stop(self, notify_finished: bool = True) -> None:
         """Abort playback immediately, close the stream, and clear queued audio."""
@@ -132,11 +152,12 @@ class AudioPlayback:
             except Empty:
                 break
 
-        self._current_chunk = None
-        self._current_offset = 0
         with self._state_lock:
+            self._current_chunk = None
+            self._current_offset = 0
             was_playing = self._is_playing
             self._is_playing = False
+            self._stream_ended = False
         if was_playing and notify_finished and self._on_finished is not None:
             self._on_finished()
 
@@ -150,37 +171,48 @@ class AudioPlayback:
         del timing, status
         outdata.fill(0)
         written = 0
-        while written < frames:
-            if self._current_chunk is None or self._current_offset >= self._current_chunk.size:
-                try:
-                    self._current_chunk = self._chunks.get_nowait()
-                    self._current_offset = 0
-                except Empty:
-                    break
+        notify_finished = False
+        with self._state_lock:
+            while written < frames:
+                if (
+                    self._current_chunk is None
+                    or self._current_offset >= self._current_chunk.size
+                ):
+                    try:
+                        self._current_chunk = self._chunks.get_nowait()
+                        self._current_offset = 0
+                    except Empty:
+                        break
 
-            remaining = self._current_chunk.size - self._current_offset
-            count = min(frames - written, remaining)
-            start = self._current_offset
-            end = start + count
-            outdata[written : written + count, :] = self._current_chunk[start:end, None]
-            self._current_offset = end
-            written += count
+                remaining = self._current_chunk.size - self._current_offset
+                count = min(frames - written, remaining)
+                start = self._current_offset
+                end = start + count
+                outdata[written : written + count, :] = (
+                    self._current_chunk[start:end, None]
+                )
+                self._current_offset = end
+                written += count
+
+            if (
+                self._current_chunk is not None
+                and self._current_offset >= self._current_chunk.size
+            ):
+                self._current_chunk = None
+                self._current_offset = 0
+
+            if (
+                self._stream_ended
+                and self._current_chunk is None
+                and self._chunks.empty()
+                and self._is_playing
+            ):
+                self._is_playing = False
+                notify_finished = True
 
         rms = float(np.sqrt(np.mean(np.square(outdata))))
         if self._on_level is not None:
             self._on_level(rms)
 
-        chunk_finished = (
-            self._current_chunk is None
-            or self._current_offset >= self._current_chunk.size
-        )
-        if chunk_finished:
-            self._current_chunk = None
-            self._current_offset = 0
-            notify_finished = False
-            with self._state_lock:
-                if self._is_playing and self._chunks.empty():
-                    self._is_playing = False
-                    notify_finished = True
-            if notify_finished and self._on_finished is not None:
-                self._on_finished()
+        if notify_finished and self._on_finished is not None:
+            self._on_finished()

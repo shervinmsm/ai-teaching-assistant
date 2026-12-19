@@ -65,7 +65,10 @@ from config import (
 )
 from diagnostics.performance import PerformanceDiagnostics
 from interface.settings import (
+    ApplicationSettings,
+    load_application_settings,
     load_pdf_context_enabled,
+    save_application_settings,
     save_pdf_context_enabled,
 )
 from knowledge.indexer import DocumentInfo, VisionIndexPlan, VisionProgress
@@ -130,6 +133,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
+        application_settings = load_application_settings()
         self.performance_diagnostics = PerformanceDiagnostics()
         _apply_light_palette()
         self.setWindowTitle("ClassroomAI")
@@ -163,6 +167,7 @@ class MainWindow(QMainWindow):
         self._voice_speaking = False
         self._speech_generation_finished = False
         self._speech_playback_seen = False
+        self._speech_playback_completed = False
         self._speech_audio_duration_seconds = 0.0
         self._voice_resume_transcription = False
         self._speech_completion_deadline = 0.0
@@ -251,7 +256,9 @@ class MainWindow(QMainWindow):
         self.performance_diagnostics_checkbox.setToolTip(
             "Disabling this stops metric collection and periodic diagnostic logging."
         )
-        self.performance_diagnostics_checkbox.setChecked(True)
+        self.performance_diagnostics_checkbox.setChecked(
+            application_settings.diagnostics_enabled
+        )
         self.performance_diagnostics_checkbox.toggled.connect(
             self._set_performance_diagnostics_enabled
         )
@@ -345,7 +352,9 @@ class MainWindow(QMainWindow):
             "Enable voice interaction (local wake phrase)"
         )
         self.wake_word_enabled_checkbox.setObjectName("wakeWordEnabledCheckbox")
-        self.wake_word_enabled_checkbox.setChecked(True)
+        self.wake_word_enabled_checkbox.setChecked(
+            application_settings.wake_word_enabled
+        )
         self.wake_word_enabled_checkbox.setToolTip(
             "Listens locally for “Gemini, speak”, captures a spoken question, "
             "and generates a spoken answer. Wake detection does not send audio "
@@ -371,7 +380,7 @@ class MainWindow(QMainWindow):
         self.question_silence_timeout_spinbox.setDecimals(1)
         self.question_silence_timeout_spinbox.setSuffix(" s")
         self.question_silence_timeout_spinbox.setValue(
-            DEFAULT_QUESTION_SILENCE_TIMEOUT_SECONDS
+            application_settings.question_silence_timeout_seconds
         )
         self.question_silence_timeout_spinbox.valueChanged.connect(
             self._question_silence_timeout_changed
@@ -379,18 +388,22 @@ class MainWindow(QMainWindow):
         self.tts_voice_combo = QComboBox()
         self.tts_voice_combo.setObjectName("ttsVoiceCombo")
         self.tts_voice_combo.addItems(GEMINI_TTS_VOICES)
-        self.tts_voice_combo.setCurrentText(DEFAULT_GEMINI_TTS_VOICE)
+        self.tts_voice_combo.setCurrentText(
+            application_settings.tts_voice
+            if application_settings.tts_voice in GEMINI_TTS_VOICES
+            else DEFAULT_GEMINI_TTS_VOICE
+        )
         self.tts_speed_spinbox = QDoubleSpinBox()
         self.tts_speed_spinbox.setObjectName("ttsSpeedSpinBox")
         self.tts_speed_spinbox.setRange(0.75, 1.5)
         self.tts_speed_spinbox.setSingleStep(0.05)
         self.tts_speed_spinbox.setDecimals(2)
         self.tts_speed_spinbox.setSuffix("×")
-        self.tts_speed_spinbox.setValue(1.0)
+        self.tts_speed_spinbox.setValue(application_settings.tts_speed)
         self.tts_volume_slider = QSlider(Qt.Orientation.Horizontal)
         self.tts_volume_slider.setObjectName("ttsVolumeSlider")
         self.tts_volume_slider.setRange(0, 100)
-        self.tts_volume_slider.setValue(80)
+        self.tts_volume_slider.setValue(application_settings.tts_volume)
         self.tts_volume_slider.setToolTip("Spoken answer output volume")
         self.tts_usage_label = QLabel("Speech usage: —")
         self.tts_usage_label.setObjectName("ttsUsageLabel")
@@ -407,7 +420,9 @@ class MainWindow(QMainWindow):
         self.voice_interruption_checkbox.setObjectName(
             "voiceInterruptionCheckbox"
         )
-        self.voice_interruption_checkbox.setChecked(True)
+        self.voice_interruption_checkbox.setChecked(
+            application_settings.voice_interruption_enabled
+        )
         self.voice_interruption_checkbox.toggled.connect(
             self._voice_interruption_changed
         )
@@ -440,12 +455,20 @@ class MainWindow(QMainWindow):
 
         self.language_combo = QComboBox()
         self.language_combo.addItems(LANGUAGES)
-        self.language_combo.setCurrentText(DEFAULT_LANGUAGE)
+        self.language_combo.setCurrentText(
+            application_settings.language
+            if application_settings.language in LANGUAGES
+            else DEFAULT_LANGUAGE
+        )
         self.language_combo.setObjectName("languageCombo")
 
         self.response_style_combo = QComboBox()
         self.response_style_combo.addItems(RESPONSE_STYLES)
-        self.response_style_combo.setCurrentText(DEFAULT_RESPONSE_STYLE)
+        self.response_style_combo.setCurrentText(
+            application_settings.response_style
+            if application_settings.response_style in RESPONSE_STYLES
+            else DEFAULT_RESPONSE_STYLE
+        )
         self.response_style_combo.setObjectName("responseStyleCombo")
 
         proxy_settings = load_socks5_settings()
@@ -481,6 +504,12 @@ class MainWindow(QMainWindow):
         self.save_proxy_settings_button.clicked.connect(self._save_proxy_settings)
 
         self._build_layout()
+        self._saved_input_device_index = (
+            application_settings.input_device_index
+        )
+        self._saved_output_device_index = (
+            application_settings.output_device_index
+        )
         self.input_device_combo.currentIndexChanged.connect(
             self._input_device_selected
         )
@@ -492,6 +521,9 @@ class MainWindow(QMainWindow):
         self.audio_manager.devices_ready.connect(self._devices_ready)
         self.audio_manager.capture_state_changed.connect(self._capture_state_changed)
         self.audio_manager.playback_state_changed.connect(self._playback_state_changed)
+        self.audio_manager.playback_finished.connect(
+            self._speech_playback_finished
+        )
         self.audio_manager.input_level_changed.connect(
             lambda level: self._update_level(self.input_level_bar, level)
         )
@@ -985,12 +1017,16 @@ class MainWindow(QMainWindow):
         old_input = self.input_device_combo.currentData()
         old_output = self.output_device_combo.currentData()
         input_index = self._preferred_device(
-            old_input,
+            old_input
+            if isinstance(old_input, int)
+            else self._saved_input_device_index,
             devices.default_input,
             devices.inputs,
         )
         output_index = self._preferred_device(
-            old_output,
+            old_output
+            if isinstance(old_output, int)
+            else self._saved_output_device_index,
             devices.default_output,
             devices.outputs,
         )
@@ -1393,6 +1429,7 @@ class MainWindow(QMainWindow):
         self._speech_completion_timer.stop()
         self._speech_generation_finished = False
         self._speech_playback_seen = False
+        self._speech_playback_completed = False
         self._speech_audio_duration_seconds = 0.0
         self._speech_completion_deadline = 0.0
         self._voice_speaking = False
@@ -1533,7 +1570,8 @@ class MainWindow(QMainWindow):
         ):
             return
         self._speech_generation_finished = True
-        if self._speech_playback_seen and not self._playback_active:
+        self.audio_manager.end_audio_stream(turn_id, generation)
+        if self._speech_playback_completed:
             self._finish_voice_turn(
                 VoiceInteractionState.WAKE_WORD_LISTENING,
                 "Answer finished. Waiting for the wake phrase.",
@@ -1551,7 +1589,7 @@ class MainWindow(QMainWindow):
         if not self._voice_turn_active or not self._speech_generation_finished:
             self._speech_completion_timer.stop()
             return
-        if self._speech_playback_seen and not self._playback_active:
+        if self._speech_playback_completed:
             self._speech_completion_timer.stop()
             self._finish_voice_turn(
                 VoiceInteractionState.WAKE_WORD_LISTENING,
@@ -1616,6 +1654,7 @@ class MainWindow(QMainWindow):
         self._speech_completion_timer.stop()
         self._speech_generation_finished = False
         self._speech_playback_seen = False
+        self._speech_playback_completed = False
         self._speech_audio_duration_seconds = 0.0
         self._speech_completion_deadline = 0.0
         self.voice_stop_button.setEnabled(False)
@@ -2235,6 +2274,7 @@ class MainWindow(QMainWindow):
         ):
             self._speech_generation_finished = False
             self._speech_playback_seen = False
+            self._speech_playback_completed = False
             self._speech_audio_duration_seconds = 0.0
             self._voice_speaking = False
             if not self.speech_service.speak(
@@ -2349,8 +2389,22 @@ class MainWindow(QMainWindow):
             )
         if not active:
             self.output_level_bar.setValue(0)
-            self._check_speech_playback_completion()
         self._update_status()
+
+    def _speech_playback_finished(self, turn_id: int, generation: int) -> None:
+        if (
+            not self._voice_turn_active
+            or turn_id != self._active_voice_turn_id
+            or generation != self._active_speech_generation
+        ):
+            return
+        self._speech_playback_completed = True
+        if self._speech_generation_finished:
+            self._speech_completion_timer.stop()
+            self._finish_voice_turn(
+                VoiceInteractionState.WAKE_WORD_LISTENING,
+                "Answer finished. Waiting for the wake phrase.",
+            )
 
     def _update_status(self) -> None:
         if self._playback_active:
@@ -2394,7 +2448,43 @@ class MainWindow(QMainWindow):
     def _show_audio_error(self, message: str) -> None:
         self.device_error_label.setText(message)
 
+    def _save_application_settings(self) -> None:
+        input_device = self.input_device_combo.currentData()
+        output_device = self.output_device_combo.currentData()
+        settings = ApplicationSettings(
+            input_device_index=(
+                input_device if isinstance(input_device, int) else None
+            ),
+            output_device_index=(
+                output_device if isinstance(output_device, int) else None
+            ),
+            diagnostics_enabled=(
+                self.performance_diagnostics_checkbox.isChecked()
+            ),
+            wake_word_enabled=self.wake_word_enabled_checkbox.isChecked(),
+            question_silence_timeout_seconds=(
+                self.question_silence_timeout_spinbox.value()
+            ),
+            tts_voice=self.tts_voice_combo.currentText(),
+            tts_speed=self.tts_speed_spinbox.value(),
+            tts_volume=self.tts_volume_slider.value(),
+            voice_interruption_enabled=(
+                self.voice_interruption_checkbox.isChecked()
+            ),
+            language=self.language_combo.currentText(),
+            response_style=self.response_style_combo.currentText(),
+        )
+        try:
+            save_application_settings(settings)
+        except RuntimeError as error:
+            QMessageBox.warning(
+                self,
+                "Settings error",
+                str(error),
+            )
+
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._save_application_settings()
         self.document_library.close()
         self.assistant_service.shutdown()
         self.transcription_service.shutdown()

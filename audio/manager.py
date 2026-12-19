@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from math import pi
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
@@ -24,6 +25,15 @@ MAX_PENDING_COMMANDS = 64
 MAX_CAPTURE_SUBSCRIBER_CHUNKS = 64
 
 
+@dataclass(frozen=True)
+class _AudioQueueItem:
+    audio: np.ndarray | None
+    sample_rate: int
+    turn_id: int
+    generation: int
+    end_of_stream: bool = False
+
+
 class _UiEventPublisher:
     """Forward worker updates through a thread-safe UI event queue."""
 
@@ -42,7 +52,7 @@ class _UiEventPublisher:
 class _AudioWorker:
     def __init__(
         self,
-        audio_queue: Queue[tuple[np.ndarray, int]],
+        audio_queue: Queue[_AudioQueueItem],
         commands: Queue[tuple[str, tuple[object, ...]]],
         wake_event: Event,
         shutdown_event: Event,
@@ -72,6 +82,10 @@ class _AudioWorker:
             publish_event,
             "playback_state_changed",
         )
+        self.playback_finished = _UiEventPublisher(
+            publish_event,
+            "playback_finished",
+        )
         self.error_occurred = _UiEventPublisher(publish_event, "error_occurred")
         self.input_selection_rejected = _UiEventPublisher(
             publish_event,
@@ -86,6 +100,10 @@ class _AudioWorker:
         self._output_device: int | None = None
         self._capture: AudioCapture | None = None
         self._playback: AudioPlayback | None = None
+        self._playback_turn_id = -1
+        self._playback_generation = -1
+        self._latest_turn_id = -1
+        self._latest_generation = -1
         self._capture_requested = False
         self._resume_capture_after_playback = False
 
@@ -245,11 +263,38 @@ class _AudioWorker:
     def drain_audio_queue(self) -> None:
         while True:
             try:
-                audio, rate = self._audio_queue.get_nowait()
+                item = self._audio_queue.get_nowait()
             except Empty:
                 if self._diagnostics is not None:
                     self._diagnostics.record("playback_input_queue_depth", 0)
                 return
+            if item.end_of_stream:
+                if (
+                    item.turn_id == self._playback_turn_id
+                    and item.generation == self._playback_generation
+                    and self._playback is not None
+                ):
+                    self._playback.end_audio_stream()
+                continue
+            if item.turn_id >= 0 and item.generation >= 0:
+                identity = (item.turn_id, item.generation)
+                latest_identity = (
+                    self._latest_turn_id,
+                    self._latest_generation,
+                )
+                if identity < latest_identity:
+                    continue
+                self._latest_turn_id = item.turn_id
+                self._latest_generation = item.generation
+                self._playback_turn_id = item.turn_id
+                self._playback_generation = item.generation
+            else:
+                self._playback_turn_id = -1
+                self._playback_generation = -1
+            audio = item.audio
+            rate = item.sample_rate
+            if audio is None:
+                continue
             playback = self._ensure_playback()
             if playback is None:
                 continue
@@ -401,8 +446,11 @@ class _AudioWorker:
     def _on_playback_finished(self) -> None:
         if self._playback is not None and self._playback.is_playing:
             return
+        turn_id = self._playback_turn_id
+        generation = self._playback_generation
         self._close_playback()
         self._resume_capture()
+        self.playback_finished.emit(turn_id, generation)
 
     def _signal_playback_finished(self) -> None:
         self._playback_finished_event.set()
@@ -433,6 +481,7 @@ class AudioManager(QObject):
     devices_ready = Signal(object)
     capture_state_changed = Signal(bool, int, bool)
     playback_state_changed = Signal(bool)
+    playback_finished = Signal(int, int)
     input_level_changed = Signal(float)
     output_level_changed = Signal(float)
     error_occurred = Signal(str)
@@ -449,7 +498,7 @@ class AudioManager(QObject):
         self._capture_buffer_lock = Lock()
         self._capture_subscribers: set[Queue[tuple[np.ndarray, float]]] = set()
         self._capture_subscribers_lock = Lock()
-        self._audio_queue: Queue[tuple[np.ndarray, int]] = Queue(
+        self._audio_queue: Queue[_AudioQueueItem] = Queue(
             maxsize=MAX_QUEUED_CHUNKS
         )
         self._commands: Queue[tuple[str, tuple[object, ...]]] = Queue(
@@ -594,7 +643,13 @@ class AudioManager(QObject):
     def play_test_tone(self) -> None:
         self._submit("test_tone")
 
-    def queue_audio(self, samples: np.ndarray, sample_rate: int) -> None:
+    def queue_audio(
+        self,
+        samples: np.ndarray,
+        sample_rate: int,
+        turn_id: int = -1,
+        generation: int = -1,
+    ) -> None:
         audio = np.asarray(samples, dtype=np.float32)
         if sample_rate <= 0 or audio.ndim not in (1, 2):
             self.error_occurred.emit(
@@ -606,7 +661,14 @@ class AudioManager(QObject):
             return
         audio = audio.copy()
         try:
-            self._audio_queue.put_nowait((audio, sample_rate))
+            self._audio_queue.put_nowait(
+                _AudioQueueItem(
+                    audio=audio,
+                    sample_rate=sample_rate,
+                    turn_id=turn_id,
+                    generation=generation,
+                )
+            )
         except Full:
             if self._diagnostics is not None:
                 self._diagnostics.increment("playback_audio_dropped_chunks")
@@ -618,6 +680,24 @@ class AudioManager(QObject):
                 "playback_input_queue_depth",
                 self._audio_queue.qsize(),
             )
+
+    def end_audio_stream(self, turn_id: int, generation: int) -> None:
+        try:
+            self._audio_queue.put_nowait(
+                _AudioQueueItem(
+                    audio=None,
+                    sample_rate=0,
+                    turn_id=turn_id,
+                    generation=generation,
+                    end_of_stream=True,
+                )
+            )
+        except Full:
+            self.error_occurred.emit(
+                "Audio input queue is full; end-of-stream was dropped."
+            )
+            return
+        self._wake_event.set()
 
     def stop_playback(self) -> None:
         self._submit("stop_playback")
