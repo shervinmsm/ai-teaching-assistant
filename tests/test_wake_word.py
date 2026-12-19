@@ -37,6 +37,24 @@ class _FakeRecognizer:
     def Result(self) -> str:
         return json.dumps({"text": self.results.pop(0)})
 
+    def PartialResult(self) -> str:
+        return json.dumps({"partial": ""})
+
+
+class _PartialRecognizer:
+    def __init__(self, partial_results: list[str]) -> None:
+        self.partial_results = partial_results
+
+    def AcceptWaveform(self, data: bytes) -> bool:
+        del data
+        return False
+
+    def Result(self) -> str:
+        return json.dumps({"text": ""})
+
+    def PartialResult(self) -> str:
+        return json.dumps({"partial": self.partial_results.pop(0)})
+
 
 class _FakeDetector:
     def __init__(self, detected: Event) -> None:
@@ -72,6 +90,27 @@ class WakeWordTests(unittest.TestCase):
         current_time[0] = 14.1
         recognizer.results.append("Gemini, speak.")
         self.assertTrue(detector.process_chunk(audio))
+
+    def test_stable_partial_phrase_activates_without_waiting_for_silence(self) -> None:
+        current_time = [1.0]
+        recognizer = _PartialRecognizer(
+            ["", "gemini speak", "gemini speak", "gemini speak", "gemini speak now"]
+        )
+        detector = LocalWakeWordDetector(
+            recognizer,
+            cooldown_seconds=4.0,
+            clock=lambda: current_time[0],
+        )
+        audio = np.zeros(1_024, dtype=np.float32)
+
+        self.assertFalse(detector.process_chunk(audio))
+        current_time[0] = 1.1
+        self.assertFalse(detector.process_chunk(audio))
+        current_time[0] = 1.25
+        self.assertFalse(detector.process_chunk(audio))
+        current_time[0] = 1.41
+        self.assertTrue(detector.process_chunk(audio))
+        self.assertFalse(detector.process_chunk(audio))
 
     def test_capture_callback_fans_out_chunk_without_consuming_transcription_queue(self) -> None:
         chunks: list[tuple[np.ndarray, float]] = []

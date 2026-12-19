@@ -23,7 +23,9 @@ from PySide6.QtCore import QObject, Signal
 from config import WAKE_WORD_COOLDOWN_SECONDS
 
 WAKE_WORD_PHRASE = "gemini speak"
+WAKE_WORD_TOKENS = tuple(WAKE_WORD_PHRASE.split())
 WAKE_WORD_GRAMMAR = '["gemini speak", "[unk]"]'
+PARTIAL_PHRASE_STABILITY_SECONDS = 0.3
 VOSK_MODEL_NAME = "vosk-model-small-en-us-0.15"
 VOSK_MODEL_URL = f"https://alphacephei.com/vosk/models/{VOSK_MODEL_NAME}.zip"
 MAX_MODEL_ARCHIVE_BYTES = 100 * 1024 * 1024
@@ -53,6 +55,9 @@ class VoskRecognizer(Protocol):
         ...
 
     def Result(self) -> str:
+        ...
+
+    def PartialResult(self) -> str:
         ...
 
 
@@ -194,6 +199,7 @@ class LocalWakeWordDetector:
         self._cooldown_seconds = cooldown_seconds
         self._clock = clock
         self._last_activation = -math.inf
+        self._partial_candidate_since: float | None = None
 
     @classmethod
     def from_model(
@@ -214,18 +220,36 @@ class LocalWakeWordDetector:
     def process_chunk(self, samples: np.ndarray) -> bool:
         audio = np.nan_to_num(samples, copy=False)
         pcm = (np.clip(audio, -1.0, 1.0) * 32767).astype("<i2", copy=False).tobytes()
-        if not self._recognizer.AcceptWaveform(pcm):
-            return False
-
-        result = json.loads(self._recognizer.Result())
-        transcript = result.get("text", "")
-        if (
-            not isinstance(transcript, str)
-            or _normalise_phrase(transcript) != tuple(WAKE_WORD_PHRASE.split())
-        ):
-            return False
-
         now = self._clock()
+        if self._recognizer.AcceptWaveform(pcm):
+            self._partial_candidate_since = None
+            result = json.loads(self._recognizer.Result())
+            transcript = result.get("text", "")
+            return self._activate_if_exact_phrase(transcript, now)
+
+        result = json.loads(self._recognizer.PartialResult())
+        transcript = result.get("partial", "")
+        if not self._is_exact_phrase(transcript):
+            self._partial_candidate_since = None
+            return False
+        if self._partial_candidate_since is None:
+            self._partial_candidate_since = now
+            return False
+        if now - self._partial_candidate_since < PARTIAL_PHRASE_STABILITY_SECONDS:
+            return False
+        self._partial_candidate_since = None
+        return self._activate_if_exact_phrase(transcript, now)
+
+    @staticmethod
+    def _is_exact_phrase(transcript: object) -> bool:
+        return (
+            isinstance(transcript, str)
+            and _normalise_phrase(transcript) == WAKE_WORD_TOKENS
+        )
+
+    def _activate_if_exact_phrase(self, transcript: object, now: float) -> bool:
+        if not self._is_exact_phrase(transcript):
+            return False
         if now - self._last_activation < self._cooldown_seconds:
             return False
         self._last_activation = now
