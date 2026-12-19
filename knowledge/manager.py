@@ -7,10 +7,12 @@ import filecmp
 from pathlib import Path
 import shutil
 from threading import Event, Lock
+from time import monotonic
 from typing import Callable, TypeVar
 
 from PySide6.QtCore import QObject, Signal
 
+from diagnostics.performance import PerformanceDiagnostics
 from knowledge.indexer import (
     DocumentChunk,
     DocumentIndexer,
@@ -39,14 +41,16 @@ class DocumentLibrary(QObject):
         documents_directory: str | Path,
         indexer: DocumentIndexer | None = None,
         search_engine: LocalDocumentSearch | SQLiteDocumentSearch | None = None,
+        diagnostics: PerformanceDiagnostics | None = None,
     ) -> None:
         super().__init__()
         self.documents_directory = Path(documents_directory).resolve()
         self.documents_directory.mkdir(parents=True, exist_ok=True)
-        self._indexer = indexer or DocumentIndexer()
+        self._indexer = indexer or DocumentIndexer(diagnostics=diagnostics)
         self._search_engine = search_engine or SQLiteDocumentSearch(
             self._indexer.database_path
         )
+        self._diagnostics = diagnostics
         self._executor = ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix="ClassroomAI-Documents",
@@ -76,7 +80,14 @@ class DocumentLibrary(QObject):
         """Search locally; callers should run this from a background worker."""
         with self._state_lock:
             chunks = self._chunks
-        return self._search_engine.search(query, chunks, limit)
+        started = monotonic()
+        try:
+            return self._search_engine.search(query, chunks, limit)
+        finally:
+            if self._diagnostics is not None:
+                self._diagnostics.record_document_search(
+                    (monotonic() - started) * 1_000
+                )
 
     def scan_documents(self) -> None:
         """Check the library and request consent before sending scanned pages."""
@@ -292,11 +303,20 @@ class DocumentLibrary(QObject):
     def _search(self, query: str, limit: int, generation: int) -> None:
         with self._state_lock:
             chunks = self._chunks
-        matches = self._search_engine.search(query, chunks, limit)
+        started = monotonic()
+        try:
+            matches = self._search_engine.search(query, chunks, limit)
+        finally:
+            if self._diagnostics is not None:
+                self._diagnostics.record_document_search(
+                    (monotonic() - started) * 1_000
+                )
         with self._state_lock:
             is_latest_search = generation == self._search_generation
             if is_latest_search:
                 self._matches = matches
+        if not is_latest_search and self._diagnostics is not None:
+            self._diagnostics.increment("stale_search_results_discarded")
         if is_latest_search:
             self._emit(self.matches_changed.emit, matches)
 
@@ -304,15 +324,39 @@ class DocumentLibrary(QObject):
         if self._closed.is_set():
             self._emit(self.error_occurred.emit, "Document service is closed.")
             return
-        future = self._executor.submit(operation)
-        future.add_done_callback(self._handle_future)
+        if self._diagnostics is not None:
+            self._diagnostics.task_delta("document_operation", 1)
+        try:
+            future = self._executor.submit(operation)
+        except RuntimeError:
+            if self._diagnostics is not None:
+                self._diagnostics.task_delta("document_operation", -1)
+            raise
+        future.add_done_callback(self._complete_document_operation)
 
     def _submit_search(self, operation: Callable[[], T]) -> None:
         if self._closed.is_set():
             self._emit(self.error_occurred.emit, "Document service is closed.")
             return
-        future = self._search_executor.submit(operation)
-        future.add_done_callback(self._handle_future)
+        if self._diagnostics is not None:
+            self._diagnostics.task_delta("document_search", 1)
+        try:
+            future = self._search_executor.submit(operation)
+        except RuntimeError:
+            if self._diagnostics is not None:
+                self._diagnostics.task_delta("document_search", -1)
+            raise
+        future.add_done_callback(self._complete_search)
+
+    def _complete_document_operation(self, future: Future[T]) -> None:
+        if self._diagnostics is not None:
+            self._diagnostics.task_delta("document_operation", -1)
+        self._handle_future(future)
+
+    def _complete_search(self, future: Future[T]) -> None:
+        if self._diagnostics is not None:
+            self._diagnostics.task_delta("document_search", -1)
+        self._handle_future(future)
 
     def _handle_future(self, future: Future[T]) -> None:
         if self._closed.is_set():

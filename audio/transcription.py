@@ -27,6 +27,7 @@ from networking.gemini_proxy import (
     create_gemini_client,
     gemini_live_connect,
 )
+from diagnostics.performance import PerformanceDiagnostics
 
 GEMINI_MODEL = "gemini-transcribe-live-1"
 GEMINI_API_VERSION = "v1beta"
@@ -254,10 +255,12 @@ class TranscriptionService(QObject):
         self,
         audio_source: _AudioSource,
         client_factory: Callable[[], _GeminiRuntime] = _create_gemini_runtime,
+        diagnostics: PerformanceDiagnostics | None = None,
     ) -> None:
         super().__init__()
         self._audio_source = audio_source
         self._client_factory = client_factory
+        self._diagnostics = diagnostics
         self._transcript = TranscriptBuffer()
         self._state_lock = Lock()
         self._metrics_lock = Lock()
@@ -280,6 +283,8 @@ class TranscriptionService(QObject):
         self._latest_latency_seconds: float | None = None
         self._latest_reported_tokens: int | None = None
         self._last_audio_sent_at = 0.0
+        self._pending_transcription_batches = 0
+        self._last_sent_capture_at = 0.0
 
         self._dispatch_timer = QTimer(self)
         self._dispatch_timer.setInterval(40)
@@ -487,6 +492,8 @@ class TranscriptionService(QObject):
         except Exception as error:
             event_name = "question_error"
             arguments = (self._describe_api_error(error),)
+        if event_name == "question_error" and self._diagnostics is not None:
+            self._diagnostics.increment("transcription_failures")
         with self._question_lock:
             if (
                 generation != self._question_generation
@@ -496,7 +503,15 @@ class TranscriptionService(QObject):
         self._post_event(event_name, *arguments)
 
     def _transcribe_question_sync(self, samples: np.ndarray, sample_rate: int) -> str:
-        return asyncio.run(self._transcribe_question_async(samples, sample_rate))
+        request_started = monotonic()
+        try:
+            return asyncio.run(self._transcribe_question_async(samples, sample_rate))
+        finally:
+            if self._diagnostics is not None:
+                self._diagnostics.record_gemini_request(
+                    (monotonic() - request_started) * 1_000,
+                    operation="transcription",
+                )
 
     async def _transcribe_question_async(
         self,
@@ -694,6 +709,12 @@ class TranscriptionService(QObject):
                                 self._capture_active
                                 and self._generation == session_generation
                             )
+                        if (
+                            still_active
+                            and self._is_retryable(error)
+                            and self._diagnostics is not None
+                        ):
+                            self._diagnostics.increment("transcription_failures")
                         if still_active and self._is_retryable(error):
                             description = self._describe_api_error(error)
                             self._post_event(
@@ -800,6 +821,7 @@ class TranscriptionService(QObject):
         google_types: Any,
     ) -> None:
         pending_audio = np.empty(0, dtype=np.float32)
+        pending_capture_at: float | None = None
         while self._is_current(generation):
             captured_chunk = await asyncio.to_thread(
                 self._audio_source.get_timestamped_capture_chunk,
@@ -814,6 +836,8 @@ class TranscriptionService(QObject):
             if captured_at < capture_started_at or samples.size == 0:
                 continue
 
+            if pending_audio.size == 0:
+                pending_capture_at = captured_at
             converted = self._resample_to_gemini_rate(
                 samples,
                 current_sample_rate or sample_rate,
@@ -825,13 +849,29 @@ class TranscriptionService(QObject):
                 audio_frames = pending_audio[:AUDIO_BATCH_FRAMES]
                 pending_audio = pending_audio[AUDIO_BATCH_FRAMES:]
                 pcm_audio = self._to_pcm16(audio_frames)
+                send_started = monotonic()
                 await session.send_realtime_input(
                     audio=google_types.Blob(
                         data=pcm_audio,
                         mime_type=f"audio/pcm;rate={GEMINI_SAMPLE_RATE}",
                     )
                 )
+                send_duration_ms = (monotonic() - send_started) * 1_000
+                batch_captured_at = pending_capture_at or captured_at
+                with self._metrics_lock:
+                    self._pending_transcription_batches += 1
+                    pending_batches = self._pending_transcription_batches
+                    self._last_sent_capture_at = captured_at
+                if self._diagnostics is not None:
+                    self._diagnostics.record_transcription_batch(
+                        max(0.0, time() - batch_captured_at) * 1_000,
+                        send_duration_ms,
+                        pending_batches,
+                        batch_captured_at,
+                    )
                 self._record_audio_sent(AUDIO_BATCH_FRAMES)
+                if pending_audio.size == 0:
+                    pending_capture_at = None
 
     async def _receive_transcripts(
         self,
@@ -865,6 +905,25 @@ class TranscriptionService(QObject):
             if segment is not None:
                 self._post_event("language", language)
                 self._post_event("segment", segment)
+            with self._metrics_lock:
+                captured_at = self._last_sent_capture_at
+                response_duration_ms = (
+                    max(0.0, monotonic() - self._last_audio_sent_at) * 1_000
+                    if self._last_audio_sent_at
+                    else 0.0
+                )
+                self._pending_transcription_batches = 0
+            if self._diagnostics is not None:
+                if captured_at:
+                    self._diagnostics.record_transcription_complete(
+                        captured_at,
+                        time(),
+                    )
+                    self._diagnostics.record(
+                        "gemini_transcription_response_ms",
+                        response_duration_ms,
+                    )
+                self._diagnostics.record("pending_transcription_batches", 0)
             self._record_transcript_latency()
 
     @staticmethod
@@ -1035,4 +1094,6 @@ class TranscriptionService(QObject):
             self._prepare_requested = False
         self._post_event("error", message)
         self._post_event("status", "Error", message)
+        if self._diagnostics is not None:
+            self._diagnostics.increment("transcription_failures")
         self._wake_loop(cancel_session=True)

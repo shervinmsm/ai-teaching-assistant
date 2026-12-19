@@ -11,12 +11,14 @@ from datetime import date
 import os
 from pathlib import Path
 from threading import Lock
+from time import monotonic
 from typing import Any, Callable, cast
 
 import numpy as np
 from PySide6.QtCore import QObject, Signal
 
 from config import GEMINI_TTS_MODEL
+from diagnostics.performance import PerformanceDiagnostics
 from networking.gemini_proxy import ProxyConfigurationError, create_gemini_client
 
 TTS_REQUEST_TIMEOUT_MS = 90_000
@@ -90,9 +92,11 @@ class GeminiSpeechService(QObject):
     def __init__(
         self,
         runtime_factory: Callable[[], _SpeechRuntime] = _create_speech_runtime,
+        diagnostics: PerformanceDiagnostics | None = None,
     ) -> None:
         super().__init__()
         self._runtime_factory = runtime_factory
+        self._diagnostics = diagnostics
         self._executor = ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix="ClassroomAI-Speech",
@@ -132,6 +136,8 @@ class GeminiSpeechService(QObject):
         except RuntimeError as error:
             self.error_occurred.emit(f"Could not start speech generation: {error}")
             return False
+        if self._diagnostics is not None:
+            self._diagnostics.task_delta("speech_generation", 1)
         future.add_done_callback(
             lambda completed: self._complete(completed, generation)
         )
@@ -156,6 +162,7 @@ class GeminiSpeechService(QObject):
         generation: int = 0,
     ) -> None:
         runtime = self._runtime_factory()
+        request_started = monotonic()
         try:
             stream = runtime.client.interactions.create(
                 model=GEMINI_TTS_MODEL,
@@ -236,17 +243,24 @@ class GeminiSpeechService(QObject):
         except Exception as error:
             raise SpeechGenerationError(_explain_speech_error(error)) from error
         finally:
-            close = getattr(runtime.client, "close", None)
-            if callable(close):
-                close()
-            async_client = getattr(runtime.client, "aio", None)
-            aclose = getattr(async_client, "aclose", None)
-            if callable(aclose):
+            try:
+                close = getattr(runtime.client, "close", None)
+                if callable(close):
+                    close()
+                async_client = getattr(runtime.client, "aio", None)
+                aclose = getattr(async_client, "aclose", None)
+                if callable(aclose):
 
-                async def close_async_client() -> None:
-                    await cast(Awaitable[None], aclose())
+                    async def close_async_client() -> None:
+                        await cast(Awaitable[None], aclose())
 
-                asyncio.run(close_async_client())
+                    asyncio.run(close_async_client())
+            finally:
+                if self._diagnostics is not None:
+                    self._diagnostics.record_gemini_request(
+                        (monotonic() - request_started) * 1_000,
+                        operation="speech",
+                    )
 
     def _emit_audio(self, raw_audio: bytes, generation: int) -> None:
         if not self._is_current(generation):
@@ -278,6 +292,8 @@ class GeminiSpeechService(QObject):
         )
 
     def _complete(self, future: Future[None], generation: int) -> None:
+        if self._diagnostics is not None:
+            self._diagnostics.task_delta("speech_generation", -1)
         try:
             future.result()
             error_message = ""

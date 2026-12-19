@@ -5,3 +5,4 @@ __pycache__/
 data/document_cache.db
 data/document_cache.db-wal
 data/document_cache.db-shm
+data/performance.log*

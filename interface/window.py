@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
     QFileDialog,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -61,6 +62,7 @@ from config import (
     LANGUAGES,
     RESPONSE_STYLES,
 )
+from diagnostics.performance import PerformanceDiagnostics
 from knowledge.indexer import DocumentInfo, VisionIndexPlan
 from knowledge.manager import DocumentLibrary
 from knowledge.search import SearchMatch
@@ -122,6 +124,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
+        self.performance_diagnostics = PerformanceDiagnostics()
         _apply_light_palette()
         self.setWindowTitle("ClassroomAI")
         screen = QGuiApplication.primaryScreen()
@@ -154,6 +157,8 @@ class MainWindow(QMainWindow):
         self._voice_resume_transcription = False
         self._speech_completion_deadline = 0.0
         self._voice_state = VoiceInteractionState.IDLE
+        self._last_ui_update_count = 0
+        self._last_ui_sample_at = monotonic()
 
         self.input_device_combo = QComboBox()
         self.input_device_combo.setObjectName("inputDeviceCombo")
@@ -220,6 +225,35 @@ class MainWindow(QMainWindow):
         self.transcription_view.document().setMaximumBlockCount(2_000)
         self.clear_transcript_button = QPushButton("Clear transcript")
         self.clear_transcript_button.clicked.connect(self._clear_transcript)
+        self.performance_diagnostics_checkbox = QCheckBox(
+            "Enable detailed diagnostics"
+        )
+        self.performance_diagnostics_checkbox.setObjectName(
+            "performanceDiagnosticsEnabledCheckbox"
+        )
+        self.performance_diagnostics_checkbox.setToolTip(
+            "Disabling this stops metric collection and periodic diagnostic logging."
+        )
+        self.performance_diagnostics_checkbox.setChecked(True)
+        self.performance_diagnostics_checkbox.toggled.connect(
+            self._set_performance_diagnostics_enabled
+        )
+        self.performance_labels = {
+            key: QLabel("Collecting…")
+            for key in (
+                "capture",
+                "transcription",
+                "gemini",
+                "queues",
+                "search",
+                "drops",
+                "resources",
+                "ui",
+            )
+        }
+        for key, label in self.performance_labels.items():
+            label.setObjectName(f"performance{key.title()}Label")
+            label.setWordWrap(True)
 
         self.document_status_label = QLabel("Loading course documents...")
         self.document_status_label.setObjectName("documentStatusLabel")
@@ -367,6 +401,12 @@ class MainWindow(QMainWindow):
         self.document_search_timer.setSingleShot(True)
         self.document_search_timer.setInterval(850)
         self.document_search_timer.timeout.connect(self._search_lecture_context)
+        self.performance_refresh_timer = QTimer(self)
+        self.performance_refresh_timer.setInterval(1_000)
+        self.performance_refresh_timer.timeout.connect(
+            self._refresh_performance_panel
+        )
+        self.performance_refresh_timer.start()
 
         self.language_combo = QComboBox()
         self.language_combo.addItems(LANGUAGES)
@@ -418,7 +458,7 @@ class MainWindow(QMainWindow):
             self._output_device_selected
         )
 
-        self.audio_manager = AudioManager()
+        self.audio_manager = AudioManager(self.performance_diagnostics)
         self.audio_manager.devices_ready.connect(self._devices_ready)
         self.audio_manager.capture_state_changed.connect(self._capture_state_changed)
         self.audio_manager.playback_state_changed.connect(self._playback_state_changed)
@@ -453,7 +493,10 @@ class MainWindow(QMainWindow):
         self.wake_word_service.error_occurred.connect(
             self._wake_word_failed
         )
-        self.transcription_service = TranscriptionService(self.audio_manager)
+        self.transcription_service = TranscriptionService(
+            self.audio_manager,
+            diagnostics=self.performance_diagnostics,
+        )
         self.transcription_service.status_changed.connect(
             self._transcription_status_changed
         )
@@ -478,7 +521,10 @@ class MainWindow(QMainWindow):
         self.transcription_service.question_error.connect(
             self._voice_question_failed
         )
-        self.document_library = DocumentLibrary(DOCUMENTS_DIRECTORY)
+        self.document_library = DocumentLibrary(
+            DOCUMENTS_DIRECTORY,
+            diagnostics=self.performance_diagnostics,
+        )
         self.document_library.documents_changed.connect(
             self._documents_changed
         )
@@ -498,7 +544,8 @@ class MainWindow(QMainWindow):
             self._vision_confirmation_pending_changed
         )
         self.assistant_service = AssistantService(
-            self.document_library.search_for_assistant
+            self.document_library.search_for_assistant,
+            diagnostics=self.performance_diagnostics,
         )
         self.assistant_service.pending_changed.connect(
             self._assistant_pending_changed
@@ -508,7 +555,9 @@ class MainWindow(QMainWindow):
         self.assistant_service.conversation_cleared.connect(
             self.assistant_conversation_view.clear
         )
-        self.speech_service = GeminiSpeechService()
+        self.speech_service = GeminiSpeechService(
+            diagnostics=self.performance_diagnostics
+        )
         self.speech_service.status_changed.connect(self._speech_status_changed)
         self.speech_service.audio_chunk_ready.connect(
             self._speech_audio_chunk_ready
@@ -627,6 +676,34 @@ class MainWindow(QMainWindow):
         transcription_layout.addWidget(self.transcription_usage_label)
         transcription_layout.addWidget(self.transcription_view)
 
+        performance_group = QGroupBox("Performance diagnostics")
+        performance_layout = QVBoxLayout(performance_group)
+        performance_layout.addWidget(self.performance_diagnostics_checkbox)
+        performance_grid = QGridLayout()
+        performance_grid.addWidget(QLabel("Capture"), 0, 0)
+        performance_grid.addWidget(self.performance_labels["capture"], 0, 1)
+        performance_grid.addWidget(QLabel("Transcription"), 1, 0)
+        performance_grid.addWidget(self.performance_labels["transcription"], 1, 1)
+        performance_grid.addWidget(QLabel("Gemini request"), 2, 0)
+        performance_grid.addWidget(self.performance_labels["gemini"], 2, 1)
+        performance_grid.addWidget(QLabel("Audio queues"), 3, 0)
+        performance_grid.addWidget(self.performance_labels["queues"], 3, 1)
+        performance_grid.addWidget(QLabel("Document search / task queue"), 4, 0)
+        performance_grid.addWidget(self.performance_labels["search"], 4, 1)
+        performance_grid.addWidget(QLabel("Dropped chunks / failures"), 5, 0)
+        performance_grid.addWidget(self.performance_labels["drops"], 5, 1)
+        performance_grid.addWidget(QLabel("CPU / memory / workers"), 6, 0)
+        performance_grid.addWidget(self.performance_labels["resources"], 6, 1)
+        performance_grid.addWidget(QLabel("UI responsiveness"), 7, 0)
+        performance_grid.addWidget(self.performance_labels["ui"], 7, 1)
+        performance_layout.addLayout(performance_grid)
+        self.performance_log_path_label = QLabel(
+            f"Periodic, content-free summaries: {self.performance_diagnostics.log_path}"
+        )
+        self.performance_log_path_label.setWordWrap(True)
+        self.performance_log_path_label.setObjectName("performanceLogPathLabel")
+        performance_layout.addWidget(self.performance_log_path_label)
+
         documents_group = QGroupBox("Course documents and lecture matches")
         documents_layout = QVBoxLayout(documents_group)
         documents_layout.setSpacing(8)
@@ -704,6 +781,7 @@ class MainWindow(QMainWindow):
         root_layout.addWidget(subtitle)
         root_layout.addWidget(audio_group)
         root_layout.addWidget(transcription_group, 1)
+        root_layout.addWidget(performance_group)
         root_layout.addWidget(documents_group)
         root_layout.addWidget(assistant_group)
         root_layout.addWidget(wake_word_group)
@@ -1378,6 +1456,16 @@ class MainWindow(QMainWindow):
         self.transcription_usage_label.setText(usage)
 
     def _transcription_segment_ready(self, segment: object) -> None:
+        started = monotonic()
+        try:
+            self._render_transcription_segment(segment)
+        finally:
+            self.performance_diagnostics.record_ui_update(
+                "transcript_widget_ms",
+                (monotonic() - started) * 1_000,
+            )
+
+    def _render_transcription_segment(self, segment: object) -> None:
         if segment is None:
             self.transcription_view.clear()
             self.transcription_language_label.setText("Detected language: —")
@@ -1520,6 +1608,16 @@ class MainWindow(QMainWindow):
         self.document_search_timer.start()
 
     def _document_matches_changed(self, matches: object) -> None:
+        started = monotonic()
+        try:
+            self._render_document_matches(matches)
+        finally:
+            self.performance_diagnostics.record_ui_update(
+                "document_matches_widget_ms",
+                (monotonic() - started) * 1_000,
+            )
+
+    def _render_document_matches(self, matches: object) -> None:
         if not isinstance(matches, (list, tuple)):
             self._document_operation_failed("Document search returned invalid data.")
             return
@@ -1578,6 +1676,103 @@ class MainWindow(QMainWindow):
         segments = self.transcription_service.get_recent_transcript()
         query = " ".join(segment.text for segment in segments[-8:])[-2_500:]
         self.document_library.search(query)
+
+    def _refresh_performance_panel(self) -> None:
+        now = monotonic()
+        elapsed = now - self._last_ui_sample_at
+        self._last_ui_sample_at = now
+        if elapsed > 0:
+            self.performance_diagnostics.record(
+                "ui_timer_lag_ms",
+                max(0.0, elapsed - 1.0) * 1_000,
+            )
+        snapshot = self.performance_diagnostics.snapshot()
+        if not snapshot.get("enabled"):
+            for label in self.performance_labels.values():
+                label.setText("Diagnostics disabled")
+            self.performance_log_path_label.setText(
+                "Periodic diagnostic logging is disabled."
+            )
+            return
+
+        values = snapshot["values"]
+        averages = snapshot["averages"]
+        counters = snapshot["counters"]
+
+        def metric(name: str, average: bool = True) -> float:
+            source = averages if average else values
+            return float(source.get(name, values.get(name, 0.0)))
+
+        ui_count = int(counters.get("ui_updates", 0))
+        ui_rate = max(0, ui_count - self._last_ui_update_count) / max(
+            elapsed,
+            0.001,
+        )
+        self._last_ui_update_count = ui_count
+        capture_ms = metric("capture_to_submission_ms")
+        callback_ms = metric("audio_callback_ms")
+        self.performance_labels["capture"].setText(
+            f"Capture → send {capture_ms:.1f} ms · callback {callback_ms:.2f} ms"
+        )
+        self.performance_labels["transcription"].setText(
+            f"End-to-end {metric('transcription_latency_ms'):.0f} ms · "
+            f"pending {int(values.get('pending_transcription_batches', 0))} batch(es)"
+        )
+        self.performance_labels["gemini"].setText(
+            f"Answer {metric('gemini_assistant_request_ms') / 1_000:.2f} s · "
+            f"question {metric('gemini_transcription_request_ms') / 1_000:.2f} s · "
+            f"speech {metric('gemini_speech_request_ms') / 1_000:.2f} s · "
+            f"vision {metric('gemini_vision_request_ms') / 1_000:.2f} s · "
+            f"audio send {metric('gemini_send_ms'):.1f} ms"
+        )
+        self.performance_labels["queues"].setText(
+            f"Capture {int(values.get('capture_queue_depth', 0))} · "
+            f"subscriber {int(values.get('subscriber_queue_depth', 0))} · "
+            f"backlog {metric('audio_backlog_age_ms'):.0f} ms"
+        )
+        self.performance_labels["search"].setText(
+            f"{metric('document_search_ms'):.1f} ms · "
+            f"{int(counters.get('pending_document_searches', 0))} pending · "
+            f"{int(counters.get('stale_search_results_discarded', 0))} stale · "
+            f"{int(counters.get('queued_tasks', 0))} task(s)"
+        )
+        dropped = (
+            int(values.get("audio_dropped_chunks", 0))
+            + int(counters.get("subscriber_dropped_chunks", 0))
+            + int(counters.get("playback_audio_dropped_chunks", 0))
+        )
+        self.performance_labels["drops"].setText(
+            f"{dropped} audio chunk(s) · "
+            f"{int(counters.get('portaudio_input_overruns', 0))} input overrun(s) · "
+            f"{int(counters.get('transcription_failures', 0))} transcription failure(s)"
+        )
+        self.performance_labels["resources"].setText(
+            f"{metric('cpu_percent', average=False):.1f}% · "
+            f"{metric('memory_mb', average=False):.1f} MB "
+            f"(Δ {metric('memory_growth_mb', average=False):+.1f} MB) · "
+            f"{int(values.get('active_worker_threads', 0))} workers"
+        )
+        self.performance_labels["ui"].setText(
+            f"Timer lag {metric('ui_timer_lag_ms', average=False):.1f} ms · "
+            f"transcript {metric('transcript_widget_ms'):.2f} ms · "
+            f"matches {metric('document_matches_widget_ms'):.2f} ms · "
+            f"{ui_rate:.1f} transcript/match updates/s"
+        )
+        if metric("ui_timer_lag_ms", average=False) >= 50:
+            self.performance_diagnostics.increment("long_gui_operations")
+        self.performance_log_path_label.setText(
+            f"Periodic, content-free summaries: {self.performance_diagnostics.log_path} · "
+            f"{int(counters.get('long_gui_operations', 0))} GUI operation(s) ≥50 ms"
+        )
+
+    def _set_performance_diagnostics_enabled(self, enabled: bool) -> None:
+        self.performance_diagnostics.set_enabled(enabled)
+        if not enabled:
+            for label in self.performance_labels.values():
+                label.setText("Diagnostics disabled")
+            self.performance_log_path_label.setText(
+                "Periodic diagnostic logging is disabled."
+            )
 
     def _assistant_question_changed(self) -> None:
         self.assistant_send_button.setEnabled(
@@ -1762,4 +1957,6 @@ class MainWindow(QMainWindow):
                 self._wake_audio_subscription
             )
         self.audio_manager.shutdown()
+        self.performance_refresh_timer.stop()
+        self.performance_diagnostics.close()
         super().closeEvent(event)

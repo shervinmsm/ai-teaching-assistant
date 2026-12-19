@@ -74,6 +74,23 @@ class MainWindowLayoutTests(unittest.TestCase):
         finally:
             window.close()
 
+    def test_performance_panel_can_disable_detailed_collection(self) -> None:
+        window = self._create_window()
+        try:
+            self.assertTrue(window.performance_diagnostics_checkbox.isChecked())
+            self.assertTrue(window.performance_labels["capture"].text())
+
+            window.performance_diagnostics_checkbox.setChecked(False)
+            self.application.processEvents()
+
+            self.assertFalse(window.performance_diagnostics.snapshot()["enabled"])
+            self.assertEqual(
+                window.performance_labels["capture"].text(),
+                "Diagnostics disabled",
+            )
+        finally:
+            window.close()
+
     def test_application_uses_consistent_light_palette(self) -> None:
         window = self._create_window()
         try:

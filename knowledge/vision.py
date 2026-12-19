@@ -7,10 +7,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from time import monotonic
 from typing import Any, Iterator, Sequence
 
 import pymupdf
 
+from diagnostics.performance import PerformanceDiagnostics
 from networking.gemini_proxy import create_gemini_client
 
 VISION_MODEL = "gemini-3.1-flash-lite"
@@ -155,9 +157,13 @@ class VisionAnalysisError(RuntimeError):
 class GeminiPageAnalyzer:
     """Analyze small page batches using Google's official Gemini SDK."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        diagnostics: PerformanceDiagnostics | None = None,
+    ) -> None:
         self._client: Any | None = None
         self._types: Any | None = None
+        self._diagnostics = diagnostics
 
     def analyze(self, image_bytes: bytes) -> VisionPageAnalysis:
         page = RenderedPdfPage(page_number=1, image_bytes=image_bytes, image_sha256="")
@@ -195,15 +201,23 @@ class GeminiPageAnalyzer:
                     data=page.image_bytes,
                     mime_type="image/jpeg",
                 )
-            response = client.models.generate_content(
-                model=VISION_MODEL,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    max_output_tokens=MAX_OUTPUT_TOKENS,
-                    temperature=0,
-                ),
-            )
+            request_started = monotonic()
+            try:
+                response = client.models.generate_content(
+                    model=VISION_MODEL,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        max_output_tokens=MAX_OUTPUT_TOKENS,
+                        temperature=0,
+                    ),
+                )
+            finally:
+                if self._diagnostics is not None:
+                    self._diagnostics.record_gemini_request(
+                        (monotonic() - request_started) * 1_000,
+                        operation="vision",
+                    )
         except Exception as error:
             raise VisionAnalysisError(
                 f"Gemini vision request failed: {type(error).__name__}: {error}"

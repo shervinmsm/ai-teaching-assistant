@@ -11,6 +11,7 @@ import re
 import sqlite3
 from typing import Protocol
 
+from diagnostics.performance import PerformanceDiagnostics
 from knowledge.database import (
     DocumentDatabase,
     database_connection,
@@ -131,6 +132,7 @@ class DocumentIndexer:
         page_extractor: Callable[[str | Path], tuple[PdfPage, ...]] = extract_pdf_pages,
         vision_cache: VisionPageCache | None = None,
         vision_analyzer_factory: Callable[[], _PageBatchAnalyzer] = GeminiPageAnalyzer,
+        diagnostics: PerformanceDiagnostics | None = None,
     ) -> None:
         self.cache_path = Path(cache_path) if cache_path else default_cache_path()
         self.database_path = self.cache_path
@@ -138,6 +140,10 @@ class DocumentIndexer:
         self._page_extractor = page_extractor
         self._legacy_vision_cache = vision_cache or VisionPageCache()
         self._vision_analyzer_factory = vision_analyzer_factory
+        if diagnostics is not None and vision_analyzer_factory is GeminiPageAnalyzer:
+            self._vision_analyzer_factory = lambda: GeminiPageAnalyzer(
+                diagnostics=diagnostics
+            )
 
     def prepare_vision_index(
         self,

@@ -1,0 +1,109 @@
+from __future__ import annotations
+
+from pathlib import Path
+from queue import Queue
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from typing import cast
+import unittest
+
+import numpy as np
+import sounddevice as sd
+
+from audio.capture import AudioCapture
+from diagnostics.performance import PerformanceDiagnostics
+
+
+class PerformanceDiagnosticsTests(unittest.TestCase):
+    def test_audio_capture_callback_records_queue_drops_and_status(self) -> None:
+        with TemporaryDirectory() as temporary:
+            diagnostics = PerformanceDiagnostics(
+                Path(temporary) / "performance.log",
+                enabled=False,
+            )
+            capture = AudioCapture(device_index=0, diagnostics=diagnostics)
+            capture._chunks = Queue(maxsize=1)
+            diagnostics.set_enabled(True)
+            try:
+                audio = np.ones((32, 1), dtype=np.float32)
+                capture._audio_callback(
+                    audio,
+                    32,
+                    None,
+                    cast(
+                        sd.CallbackFlags,
+                        SimpleNamespace(input_overflow=True),
+                    ),
+                )
+                capture._audio_callback(
+                    audio,
+                    32,
+                    None,
+                    cast(
+                        sd.CallbackFlags,
+                        SimpleNamespace(input_overflow=False),
+                    ),
+                )
+
+                snapshot = diagnostics.snapshot()
+                self.assertEqual(capture.dropped_chunks, 1)
+                self.assertEqual(snapshot["values"]["capture_queue_depth"], 1.0)
+                self.assertEqual(snapshot["values"]["audio_dropped_chunks"], 1.0)
+                self.assertGreaterEqual(snapshot["values"]["audio_callback_ms"], 0)
+                self.assertEqual(snapshot["counters"]["portaudio_input_overruns"], 1)
+            finally:
+                diagnostics.close()
+
+    def test_records_only_aggregate_metrics_and_portaudio_overruns(self) -> None:
+        with TemporaryDirectory() as temporary:
+            diagnostics = PerformanceDiagnostics(
+                Path(temporary) / "performance.log",
+                enabled=False,
+            )
+            try:
+                diagnostics.record("transcription_latency_ms", 123.0)
+                self.assertFalse(diagnostics.snapshot()["enabled"])
+
+                diagnostics.set_enabled(True)
+                diagnostics.record_capture_callback(
+                    2.5,
+                    SimpleNamespace(input_overflow=True),
+                    queue_depth=3,
+                    dropped_chunks=1,
+                    captured_at=100.0,
+                )
+                diagnostics.task_delta("document_search", 1)
+
+                snapshot = diagnostics.snapshot()
+                self.assertEqual(snapshot["values"]["audio_callback_ms"], 2.5)
+                self.assertEqual(snapshot["values"]["capture_queue_depth"], 3.0)
+                self.assertEqual(snapshot["counters"]["portaudio_input_overruns"], 1)
+                self.assertEqual(
+                    snapshot["counters"]["pending_document_searches"],
+                    1,
+                )
+                self.assertNotIn("conversation", str(snapshot).lower())
+            finally:
+                diagnostics.close()
+
+    def test_disabling_diagnostics_clears_and_stops_metric_collection(self) -> None:
+        with TemporaryDirectory() as temporary:
+            diagnostics = PerformanceDiagnostics(
+                Path(temporary) / "performance.log",
+                enabled=True,
+            )
+            try:
+                diagnostics.record("gemini_request_ms", 250.0)
+                diagnostics.set_enabled(False)
+                diagnostics.record("gemini_request_ms", 500.0)
+
+                self.assertEqual(diagnostics.snapshot(), {"enabled": False})
+
+                diagnostics.set_enabled(True)
+                self.assertNotIn("gemini_request_ms", diagnostics.snapshot()["values"])
+            finally:
+                diagnostics.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -6,6 +6,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 import re
 from threading import Lock
+from time import monotonic
 from typing import Callable, Iterable, Protocol
 
 from PySide6.QtCore import QObject, Signal
@@ -27,6 +28,7 @@ from config import (
     DEFAULT_LANGUAGE,
     DEFAULT_RESPONSE_STYLE,
 )
+from diagnostics.performance import PerformanceDiagnostics
 from knowledge.search import SearchMatch
 
 SOURCE_MARKER_PATTERN = re.compile(r"\[S(\d+)\]")
@@ -55,10 +57,12 @@ class AssistantService(QObject):
         self,
         document_search: Callable[[str, int], tuple[SearchMatch, ...]],
         answer_generator: _AnswerGenerator | None = None,
+        diagnostics: PerformanceDiagnostics | None = None,
     ) -> None:
         super().__init__()
         self._document_search = document_search
         self._answer_generator = answer_generator or GeminiAssistant()
+        self._diagnostics = diagnostics
         self._executor = ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix="ClassroomAI-Assistant",
@@ -120,6 +124,8 @@ class AssistantService(QObject):
             self.pending_changed.emit(False)
             self.error_occurred.emit(f"Could not start the assistant: {error}")
             return False
+        if self._diagnostics is not None:
+            self._diagnostics.task_delta("assistant_request", 1)
         future.add_done_callback(
             lambda completed: self._complete_request(
                 completed,
@@ -185,7 +191,15 @@ class AssistantService(QObject):
             max_passage_characters=ASSISTANT_MAX_PASSAGE_CHARACTERS,
             max_conversation_messages=ASSISTANT_MAX_CONVERSATION_TURNS * 2,
         )
-        answer = self._answer_generator.generate(context.prompt)
+        request_started = monotonic()
+        try:
+            answer = self._answer_generator.generate(context.prompt)
+        finally:
+            if self._diagnostics is not None:
+                self._diagnostics.record_gemini_request(
+                    (monotonic() - request_started) * 1_000,
+                    operation="assistant",
+                )
         safe_answer, cited_references = _resolve_citations(
             answer,
             context.references,
@@ -202,6 +216,8 @@ class AssistantService(QObject):
         generation: int,
         question: str,
     ) -> None:
+        if self._diagnostics is not None:
+            self._diagnostics.task_delta("assistant_request", -1)
         try:
             reply = future.result()
             error_message = ""

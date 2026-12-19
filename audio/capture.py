@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from queue import Empty, Full, Queue
 from collections.abc import Callable
-from time import time
+from time import perf_counter, time
 
 import numpy as np
 import sounddevice as sd
+
+from diagnostics.performance import PerformanceDiagnostics
 
 DEFAULT_SAMPLE_RATE = 16_000
 DEFAULT_CHUNK_FRAMES = 1_024
@@ -24,12 +26,15 @@ class AudioCapture:
         chunk_frames: int = DEFAULT_CHUNK_FRAMES,
         on_level: Callable[[float], None] | None = None,
         on_chunk: Callable[[np.ndarray, float], None] | None = None,
+        diagnostics: PerformanceDiagnostics | None = None,
     ) -> None:
         self.device_index = device_index
         self.sample_rate = sample_rate
         self.chunk_frames = chunk_frames
         self._on_level = on_level
         self._on_chunk = on_chunk
+        self._diagnostics = diagnostics
+        self._dropped_chunks = 0
         self._stream: sd.InputStream | None = None
         self._chunks: Queue[tuple[np.ndarray, float]] = Queue(
             maxsize=MAX_QUEUED_CHUNKS
@@ -38,6 +43,10 @@ class AudioCapture:
     @property
     def is_running(self) -> bool:
         return self._stream is not None and self._stream.active
+
+    @property
+    def dropped_chunks(self) -> int:
+        return self._dropped_chunks
 
     def start(self) -> int:
         """Start capture, falling back to the device default rate if required."""
@@ -117,12 +126,14 @@ class AudioCapture:
         timing: object,
         status: sd.CallbackFlags,
     ) -> None:
-        del frames, timing, status
+        del frames, timing
+        callback_started = perf_counter()
         chunk = indata[:, 0].copy()
         captured_at = time()
         try:
             self._chunks.put_nowait((chunk, captured_at))
         except Full:
+            self._dropped_chunks += 1
             try:
                 self._chunks.get_nowait()
             except Empty:
@@ -135,6 +146,14 @@ class AudioCapture:
         rms = float(np.sqrt(np.mean(np.square(chunk))))
         if self._on_level is not None:
             self._on_level(rms)
+        if self._diagnostics is not None:
+            self._diagnostics.record_capture_callback(
+                (perf_counter() - callback_started) * 1_000,
+                status,
+                self._chunks.qsize(),
+                self._dropped_chunks,
+                captured_at,
+            )
 
     def _discard_queued_chunks(self) -> None:
         while True:

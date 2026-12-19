@@ -18,6 +18,7 @@ from audio.playback import (
     MAX_AUDIO_CHUNK_SECONDS,
     MAX_QUEUED_CHUNKS,
 )
+from diagnostics.performance import PerformanceDiagnostics
 
 MAX_PENDING_COMMANDS = 64
 MAX_CAPTURE_SUBSCRIBER_CHUNKS = 64
@@ -48,6 +49,7 @@ class _AudioWorker:
         publish_event: Callable[..., None],
         publish_level: Callable[[str, float], None],
         publish_capture_chunk: Callable[[np.ndarray, float], None],
+        diagnostics: PerformanceDiagnostics | None = None,
     ) -> None:
         self._audio_queue = audio_queue
         self._commands = commands
@@ -56,6 +58,7 @@ class _AudioWorker:
         self._playback_finished_event = Event()
         self._publish_level = publish_level
         self._publish_capture_chunk = publish_capture_chunk
+        self._diagnostics = diagnostics
         self.devices_ready = _UiEventPublisher(publish_event, "devices_ready")
         self.capture_buffer_changed = _UiEventPublisher(
             publish_event,
@@ -123,6 +126,9 @@ class _AudioWorker:
                     self.stop_playback()
             except (sd.PortAudioError, ValueError, RuntimeError) as error:
                 self.error_occurred.emit(f"Audio command failed: {error}")
+            finally:
+                if self._diagnostics is not None:
+                    self._diagnostics.task_delta("audio_command", -1)
 
     def refresh_devices(self) -> None:
         try:
@@ -241,6 +247,8 @@ class _AudioWorker:
             try:
                 audio, rate = self._audio_queue.get_nowait()
             except Empty:
+                if self._diagnostics is not None:
+                    self._diagnostics.record("playback_input_queue_depth", 0)
                 return
             playback = self._ensure_playback()
             if playback is None:
@@ -313,6 +321,7 @@ class _AudioWorker:
                 float(level),
             ),
             on_chunk=self._publish_capture_chunk,
+            diagnostics=self._diagnostics,
         )
         try:
             actual_rate = capture.start()
@@ -430,8 +439,12 @@ class AudioManager(QObject):
     input_selection_rejected = Signal(object)
     output_selection_rejected = Signal(object)
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        diagnostics: PerformanceDiagnostics | None = None,
+    ) -> None:
         super().__init__()
+        self._diagnostics = diagnostics
         self._capture_buffer: AudioCapture | None = None
         self._capture_buffer_lock = Lock()
         self._capture_subscribers: set[Queue[tuple[np.ndarray, float]]] = set()
@@ -457,6 +470,7 @@ class AudioManager(QObject):
             self._post_ui_event,
             self._post_audio_level,
             self._publish_capture_chunk,
+            self._diagnostics,
         )
 
         self._poll_timer = QTimer(self)
@@ -552,10 +566,14 @@ class AudioManager(QObject):
     def _publish_capture_chunk(self, samples: np.ndarray, captured_at: float) -> None:
         with self._capture_subscribers_lock:
             subscribers = tuple(self._capture_subscribers)
+        diagnostics = getattr(self, "_diagnostics", None)
+        maximum_depth = 0
         for subscriber in subscribers:
+            dropped = False
             try:
                 subscriber.put_nowait((samples.copy(), captured_at))
             except Full:
+                dropped = True
                 try:
                     subscriber.get_nowait()
                 except Empty:
@@ -564,6 +582,14 @@ class AudioManager(QObject):
                     subscriber.put_nowait((samples.copy(), captured_at))
                 except Full:
                     continue
+            maximum_depth = max(maximum_depth, subscriber.qsize())
+            if diagnostics is not None:
+                diagnostics.record_subscriber_queue(
+                    subscriber.qsize(),
+                    dropped,
+                )
+        if diagnostics is not None:
+            diagnostics.record("subscriber_queue_depth", maximum_depth)
 
     def play_test_tone(self) -> None:
         self._submit("test_tone")
@@ -582,9 +608,16 @@ class AudioManager(QObject):
         try:
             self._audio_queue.put_nowait((audio, sample_rate))
         except Full:
+            if self._diagnostics is not None:
+                self._diagnostics.increment("playback_audio_dropped_chunks")
             self.error_occurred.emit("Audio input queue is full; the chunk was dropped.")
             return
         self._wake_event.set()
+        if self._diagnostics is not None:
+            self._diagnostics.record(
+                "playback_input_queue_depth",
+                self._audio_queue.qsize(),
+            )
 
     def stop_playback(self) -> None:
         self._submit("stop_playback")
@@ -600,6 +633,9 @@ class AudioManager(QObject):
                 "Audio command queue is full; the request was dropped."
             )
             return
+        if self._diagnostics is not None:
+            self._diagnostics.task_delta("audio_command", 1)
+            self._diagnostics.record("queued_audio_commands", self._commands.qsize())
         self._wake_event.set()
 
     def get_capture_chunk(self, timeout: float = 0.0) -> np.ndarray | None:
