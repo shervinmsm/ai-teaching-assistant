@@ -32,6 +32,7 @@ class DocumentLibrary(QObject):
     documents_changed = Signal(object)
     matches_changed = Signal(object)
     status_changed = Signal(str)
+    progress_changed = Signal(object)
     error_occurred = Signal(str)
     vision_confirmation_requested = Signal(object)
     vision_confirmation_pending = Signal(bool)
@@ -189,6 +190,7 @@ class DocumentLibrary(QObject):
         )
 
     def _vision_progress(self, progress: VisionProgress) -> None:
+        self._emit(self.progress_changed.emit, progress)
         cost_label = (
             "estimated paid-tier cost"
             if progress.cost_is_estimated

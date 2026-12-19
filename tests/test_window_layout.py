@@ -17,7 +17,7 @@ from PySide6.QtWidgets import QApplication, QScrollArea
 from ai.assistant import AssistantReply
 from ai.context import AssistantReference
 from audio.transcription import TranscriptSegment
-from knowledge.indexer import DocumentChunk
+from knowledge.indexer import DocumentChunk, VisionProgress
 from knowledge.search import SearchMatch
 from interface.window import MainWindow
 
@@ -88,6 +88,40 @@ class MainWindowLayoutTests(unittest.TestCase):
                 window.performance_labels["capture"].text(),
                 "Diagnostics disabled",
             )
+        finally:
+            window.close()
+
+    def test_pdf_analysis_displays_page_progress(self) -> None:
+        window = self._create_window()
+        try:
+            window._document_status_changed("Analyzing confirmed PDF pages with Gemini...")
+            self.assertFalse(window.document_progress_bar.isHidden())
+            self.assertEqual(window.document_progress_bar.minimum(), 0)
+            self.assertEqual(window.document_progress_bar.maximum(), 0)
+
+            window._document_progress_changed(
+                VisionProgress(
+                    completed_pages=3,
+                    total_pages=8,
+                    input_tokens=100,
+                    output_tokens=200,
+                    cost_usd=0.01,
+                    cost_is_estimated=False,
+                    batch_number=1,
+                    batch_count=2,
+                )
+            )
+            window._document_status_changed(
+                "Gemini vision: 3/8 page(s) analyzed · batch 1/2 · paid-tier cost estimate $0.0100"
+            )
+
+            self.assertFalse(window.document_progress_bar.isHidden())
+            self.assertEqual(window.document_progress_bar.maximum(), 8)
+            self.assertEqual(window.document_progress_bar.value(), 3)
+            self.assertIn("3/8", window.document_progress_bar.format())
+
+            window._document_status_changed("2 PDF(s) found · 8 searchable passage(s)")
+            self.assertTrue(window.document_progress_bar.isHidden())
         finally:
             window.close()
 

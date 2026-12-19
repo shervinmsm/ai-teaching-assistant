@@ -63,7 +63,7 @@ from config import (
     RESPONSE_STYLES,
 )
 from diagnostics.performance import PerformanceDiagnostics
-from knowledge.indexer import DocumentInfo, VisionIndexPlan
+from knowledge.indexer import DocumentInfo, VisionIndexPlan, VisionProgress
 from knowledge.manager import DocumentLibrary
 from knowledge.search import SearchMatch
 from knowledge.vision import VISION_MODEL
@@ -258,6 +258,11 @@ class MainWindow(QMainWindow):
         self.document_status_label = QLabel("Loading course documents...")
         self.document_status_label.setObjectName("documentStatusLabel")
         self.document_status_label.setWordWrap(True)
+        self.document_progress_bar = QProgressBar()
+        self.document_progress_bar.setObjectName("documentProgressBar")
+        self.document_progress_bar.setRange(0, 0)
+        self.document_progress_bar.setFormat("Preparing PDF analysis…")
+        self.document_progress_bar.setVisible(False)
         self.document_list = QListWidget()
         self.document_list.setObjectName("documentList")
         self.document_list.setMinimumHeight(72)
@@ -534,6 +539,9 @@ class MainWindow(QMainWindow):
         self.document_library.status_changed.connect(
             self._document_status_changed
         )
+        self.document_library.progress_changed.connect(
+            self._document_progress_changed
+        )
         self.document_library.error_occurred.connect(
             self._document_operation_failed
         )
@@ -708,6 +716,7 @@ class MainWindow(QMainWindow):
         documents_layout = QVBoxLayout(documents_group)
         documents_layout.setSpacing(8)
         documents_layout.addWidget(self.document_status_label)
+        documents_layout.addWidget(self.document_progress_bar)
         documents_layout.addWidget(self.document_list)
         document_actions = QHBoxLayout()
         document_actions.addWidget(self.add_documents_button)
@@ -1663,6 +1672,35 @@ class MainWindow(QMainWindow):
 
     def _document_status_changed(self, status: str) -> None:
         self.document_status_label.setText(status)
+        if status.startswith(
+            (
+                "Checking course PDFs",
+                "Adding and indexing selected PDFs",
+                "Removing the selected PDF",
+                "Analyzing confirmed PDF pages",
+            )
+        ):
+            self.document_progress_bar.setRange(0, 0)
+            self.document_progress_bar.setFormat("Preparing PDF analysis…")
+            self.document_progress_bar.setVisible(True)
+        elif status.startswith("Waiting for your approval"):
+            self.document_progress_bar.setVisible(False)
+        elif status.startswith("Gemini vision:"):
+            return
+        else:
+            self.document_progress_bar.setVisible(False)
+
+    def _document_progress_changed(self, progress: object) -> None:
+        if not isinstance(progress, VisionProgress):
+            return
+        self.document_progress_bar.setRange(0, progress.total_pages)
+        self.document_progress_bar.setValue(progress.completed_pages)
+        self.document_progress_bar.setFormat(
+            f"Analyzing PDF pages: {progress.completed_pages}/"
+            f"{progress.total_pages} · batch "
+            f"{progress.batch_number}/{progress.batch_count}"
+        )
+        self.document_progress_bar.setVisible(True)
 
     def _document_operation_failed(self, message: str) -> None:
         current_status = self.document_status_label.text()
