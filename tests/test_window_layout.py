@@ -469,6 +469,15 @@ class MainWindowLayoutTests(unittest.TestCase):
     def test_assistant_panel_sends_questions_and_displays_verified_references(self) -> None:
         window = self._create_window()
         try:
+            window.resize(750, 650)
+            window.show()
+            self.application.processEvents()
+
+            self.assertGreaterEqual(
+                window.assistant_status_label.geometry().top(),
+                window.assistant_question_input.geometry().bottom(),
+            )
+
             window._transcription_segment_ready(
                 TranscriptSegment(
                     datetime.now(timezone.utc),
