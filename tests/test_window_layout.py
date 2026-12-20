@@ -373,7 +373,11 @@ class MainWindowLayoutTests(unittest.TestCase):
             window._speech_failed("Stale speech error", 7, 2)
             self.assertTrue(window._voice_turn_active)
             self.assertEqual(window._active_voice_turn_id, 8)
-            with patch.object(window.speech_service, "speak", return_value=True) as speak:
+            with patch.object(
+                window.speech_service,
+                "finish_turn",
+                return_value=True,
+            ) as finish_turn:
                 window._assistant_answer_ready(
                     AssistantReply(
                         question="Current question",
@@ -382,8 +386,7 @@ class MainWindowLayoutTests(unittest.TestCase):
                         request_id=8,
                     )
                 )
-            speak.assert_called_once()
-            self.assertEqual(speak.call_args.kwargs["turn_id"], 8)
+            finish_turn.assert_called_once_with(8, 3)
             self.assertIn(
                 "Current answer",
                 window.assistant_conversation_view.toPlainText(),
@@ -814,6 +817,52 @@ class MainWindowLayoutTests(unittest.TestCase):
 
             window._clear_assistant_conversation()
             self.assertEqual(window.assistant_conversation_view.toPlainText(), "")
+        finally:
+            window.close()
+
+    def test_incremental_voice_sentences_start_and_finish_one_turn(self) -> None:
+        window = self._create_window()
+        try:
+            window._voice_interaction_enabled = True
+            window._voice_turn_active = True
+            window._active_voice_turn_id = 22
+            window._active_assistant_generation = 33
+            window._active_speech_generation = None
+
+            with (
+                patch.object(
+                    window.speech_service,
+                    "begin_turn",
+                    return_value=91,
+                ) as begin_turn,
+                patch.object(
+                    window.speech_service,
+                    "enqueue_sentence",
+                    return_value=True,
+                ) as enqueue_sentence,
+                patch.object(
+                    window.speech_service,
+                    "finish_turn",
+                    return_value=True,
+                ) as finish_turn,
+            ):
+                window._assistant_answer_sentence_ready(
+                    "The first sentence.",
+                    22,
+                    33,
+                )
+                begin_turn.assert_called_once_with(22)
+                enqueue_sentence.assert_called_once()
+                window._assistant_answer_ready(
+                    AssistantReply(
+                        question="Explain this.",
+                        answer="The first sentence.",
+                        references=(),
+                        request_id=22,
+                        generation=33,
+                    )
+                )
+                finish_turn.assert_called_once_with(22, 91)
         finally:
             window.close()
 

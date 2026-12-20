@@ -9,6 +9,7 @@ from time import monotonic, sleep
 import wave
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -118,6 +119,163 @@ class GeminiSpeechTests(unittest.TestCase):
             self.assertEqual(content[0]["text"], "The answer is 42.")
             self.assertIn("1.10x", content[0]["annotations"][0]["style"])
             self.assertTrue(client.closed)
+        finally:
+            service.shutdown()
+
+    def test_incremental_turn_reports_tts_error_without_stopping_remaining_work(self) -> None:
+        class FailingInteractions:
+            def create(self, **request: object) -> object:
+                del request
+                raise RuntimeError("blocking")
+
+        client = _FakeClient(FailingInteractions())
+        service = GeminiSpeechService(
+            runtime_factory=lambda: _SpeechRuntime(client=client)
+        )
+        errors: list[tuple[str, int, int]] = []
+        completed: list[tuple[int, int]] = []
+        service.error_occurred.connect(
+            lambda message, turn_id, generation: errors.append(
+                (message, turn_id, generation)
+            )
+        )
+        service.speech_turn_completed.connect(
+            lambda turn_id, generation: completed.append((turn_id, generation))
+        )
+        try:
+            generation = service.begin_turn(28)
+            assert generation is not None
+            self.assertTrue(
+                service.enqueue_sentence(
+                    "A sentence.",
+                    "Kore",
+                    1.0,
+                    28,
+                    generation,
+                )
+            )
+            self.assertTrue(service.finish_turn(28, generation))
+            self.assertTrue(
+                _wait_for(
+                    self.application,
+                    lambda: bool(errors),
+                    timeout=3.0,
+                )
+            )
+            self.assertIn("blocking", errors[0][0])
+        finally:
+            service.shutdown()
+
+    def test_incremental_turn_queue_is_bounded_and_cancellable(self) -> None:
+        release = Event()
+
+        def blocking_generate(
+            text: str,
+            voice: str,
+            speed: float,
+            generation: int,
+            turn_id: int,
+            emit_completed: bool = True,
+        ) -> None:
+            del text, voice, speed, generation, turn_id, emit_completed
+            release.wait(timeout=5.0)
+
+        client = _FakeClient()
+        service = GeminiSpeechService(
+            runtime_factory=lambda: _SpeechRuntime(client=client)
+        )
+        completed: list[tuple[int, int]] = []
+        service.speech_turn_completed.connect(
+            lambda turn_id, generation: completed.append((turn_id, generation))
+        )
+        try:
+            generation = service.begin_turn(31)
+            assert generation is not None
+            with patch.object(
+                service,
+                "_generate",
+                side_effect=blocking_generate,
+            ):
+                for index in range(8):
+                    self.assertTrue(
+                        service.enqueue_sentence(
+                            f"Sentence {index}.",
+                            "Kore",
+                            1.0,
+                            31,
+                            generation,
+                        )
+                    )
+                self.assertFalse(
+                    service.enqueue_sentence(
+                        "Oversized queue sentence.",
+                        "Kore",
+                        1.0,
+                        31,
+                        generation,
+                    )
+                )
+                service.cancel()
+                release.set()
+                sleep(0.05)
+                self.assertEqual(completed, [])
+                self.assertEqual(service._pending_sentence_futures, set())
+        finally:
+            release.set()
+            service.shutdown()
+
+    def test_incremental_turn_waits_for_all_sentences_then_completes_once(self) -> None:
+        interactions = _InterruptibleInteractions()
+        client = _FakeClient(interactions)
+        service = GeminiSpeechService(
+            runtime_factory=lambda: _SpeechRuntime(client=client)
+        )
+        completed: list[tuple[int, int]] = []
+        service.speech_turn_completed.connect(
+            lambda turn_id, generation: completed.append((turn_id, generation))
+        )
+        try:
+            generation = service.begin_turn(21)
+            assert generation is not None
+            self.assertTrue(
+                service.enqueue_sentence(
+                    "First sentence.",
+                    "Kore",
+                    1.0,
+                    21,
+                    generation,
+                )
+            )
+            self.assertTrue(
+                interactions.stream_created[0].wait(timeout=2.0)
+            )
+            self.assertTrue(
+                service.enqueue_sentence(
+                    "Second sentence.",
+                    "Kore",
+                    1.0,
+                    21,
+                    generation,
+                )
+            )
+            self.assertTrue(service.finish_turn(21, generation))
+            sleep(0.05)
+            self.assertEqual(completed, [])
+
+            interactions.blocking_streams[0].close()
+            self.assertTrue(
+                interactions.stream_created[1].wait(timeout=2.0)
+            )
+            sleep(0.05)
+            self.assertEqual(completed, [])
+
+            interactions.blocking_streams[1].close()
+            self.assertTrue(
+                _wait_for(self.application, lambda: bool(completed), timeout=3.0)
+            )
+            self.assertEqual(completed, [(21, generation)])
+            self.assertFalse(service.finish_turn(21, generation))
+            self.assertEqual(completed, [(21, generation)])
         finally:
             service.shutdown()
 

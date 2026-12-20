@@ -205,6 +205,36 @@ class PerformanceDiagnostics:
             float(character_count),
         )
 
+    def record_assistant_sentence(self, *, first_sentence_ms: float) -> None:
+        self.record(
+            "gemini_assistant_first_sentence_ms",
+            first_sentence_ms,
+        )
+
+    def record_assistant_answer_complete(self, duration_ms: float) -> None:
+        self.record(
+            "gemini_assistant_answer_complete_ms",
+            duration_ms,
+        )
+
+    def record_tts_first_request(self, duration_ms: float) -> None:
+        self.record(
+            "gemini_tts_first_request_ms",
+            duration_ms,
+        )
+
+    def record_tts_first_audio(self, duration_ms: float) -> None:
+        self.record(
+            "gemini_tts_first_audio_ms",
+            duration_ms,
+        )
+
+    def record_tts_first_playback(self, duration_ms: float) -> None:
+        self.record(
+            "gemini_tts_first_playback_ms",
+            duration_ms,
+        )
+
     def record_assistant_failure(
         self,
         error: Exception,

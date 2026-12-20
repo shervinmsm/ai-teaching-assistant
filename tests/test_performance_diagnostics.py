@@ -135,6 +135,34 @@ class PerformanceDiagnosticsTests(unittest.TestCase):
             finally:
                 diagnostics.close()
 
+    def test_records_incremental_answer_and_tts_milestones(self) -> None:
+        with TemporaryDirectory() as temporary:
+            diagnostics = PerformanceDiagnostics(
+                Path(temporary) / "performance.log",
+                enabled=True,
+            )
+            try:
+                diagnostics.record_assistant_sentence(first_sentence_ms=812.5)
+                diagnostics.record_assistant_answer_complete(4_250.0)
+                diagnostics.record_tts_first_request(930.0)
+                diagnostics.record_tts_first_audio(1_175.0)
+                diagnostics.record_tts_first_playback(1_350.0)
+
+                values = diagnostics.snapshot()["values"]
+                self.assertEqual(
+                    values["gemini_assistant_first_sentence_ms"],
+                    812.5,
+                )
+                self.assertEqual(
+                    values["gemini_assistant_answer_complete_ms"],
+                    4250.0,
+                )
+                self.assertEqual(values["gemini_tts_first_request_ms"], 930.0)
+                self.assertEqual(values["gemini_tts_first_audio_ms"], 1175.0)
+                self.assertEqual(values["gemini_tts_first_playback_ms"], 1350.0)
+            finally:
+                diagnostics.close()
+
     def test_records_sanitized_assistant_failure_diagnostics(self) -> None:
         with TemporaryDirectory() as temporary:
             diagnostics = PerformanceDiagnostics(

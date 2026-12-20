@@ -171,6 +171,8 @@ class MainWindow(QMainWindow):
         self._speech_audio_duration_seconds = 0.0
         self._voice_resume_transcription = False
         self._speech_completion_deadline = 0.0
+        self._speech_turn_started_at: float | None = None
+        self._tts_first_playback_recorded = False
         self._active_assistant_generation: int | None = None
         self._active_assistant_request_id: int | None = None
         self._assistant_stream_start: int | None = None
@@ -624,6 +626,9 @@ class MainWindow(QMainWindow):
         self.assistant_service.answer_chunk_ready.connect(
             self._assistant_answer_chunk_ready
         )
+        self.assistant_service.answer_sentence_ready.connect(
+            self._assistant_answer_sentence_ready
+        )
         self.assistant_service.answer_ready.connect(self._assistant_answer_ready)
         self.assistant_service.error_occurred.connect(self._assistant_error)
         self.assistant_service.request_error.connect(
@@ -641,6 +646,9 @@ class MainWindow(QMainWindow):
         )
         self.speech_service.speech_completed.connect(
             self._speech_generation_completed
+        )
+        self.speech_service.speech_turn_completed.connect(
+            self._speech_turn_completed
         )
         self.speech_service.usage_changed.connect(
             self.tts_usage_label.setText
@@ -1432,6 +1440,8 @@ class MainWindow(QMainWindow):
         self._speech_playback_completed = False
         self._speech_audio_duration_seconds = 0.0
         self._speech_completion_deadline = 0.0
+        self._speech_turn_started_at = None
+        self._tts_first_playback_recorded = False
         self._voice_speaking = False
 
     def _voice_question_ready(
@@ -1569,6 +1579,22 @@ class MainWindow(QMainWindow):
             or generation != self._active_speech_generation
         ):
             return
+        self._mark_speech_audio_finished(turn_id, generation)
+
+    def _speech_turn_completed(self, turn_id: int, generation: int) -> None:
+        if (
+            not self._voice_turn_active
+            or turn_id != self._active_voice_turn_id
+            or generation != self._active_speech_generation
+        ):
+            return
+        self._mark_speech_audio_finished(turn_id, generation)
+
+    def _mark_speech_audio_finished(
+        self,
+        turn_id: int,
+        generation: int,
+    ) -> None:
         self._speech_generation_finished = True
         self.audio_manager.end_audio_stream(turn_id, generation)
         if self._speech_playback_completed:
@@ -1624,6 +1650,8 @@ class MainWindow(QMainWindow):
         ):
             return
         self._append_assistant_message("Speech error", message)
+        self.speech_service.cancel()
+        self.audio_manager.stop_playback()
         self._finish_voice_turn(VoiceInteractionState.ERROR, message)
 
     def _stop_voice_response(self) -> None:
@@ -1657,6 +1685,8 @@ class MainWindow(QMainWindow):
         self._speech_playback_completed = False
         self._speech_audio_duration_seconds = 0.0
         self._speech_completion_deadline = 0.0
+        self._speech_turn_started_at = None
+        self._tts_first_playback_recorded = False
         self.voice_stop_button.setEnabled(False)
         if was_speaking:
             self.audio_manager.stop_playback()
@@ -2038,10 +2068,15 @@ class MainWindow(QMainWindow):
         self.performance_labels["gemini"].setText(
             f"Answer {metric('gemini_assistant_request_ms') / 1_000:.2f} s · "
             f"first text {metric('gemini_assistant_first_chunk_ms'):.0f} ms · "
+            f"first sentence {metric('gemini_assistant_first_sentence_ms'):.0f} ms · "
+            f"answer complete {metric('gemini_assistant_answer_complete_ms'):.0f} ms · "
             f"{int(values.get('gemini_assistant_chunk_count', 0))} chunk(s) · "
             f"{int(values.get('gemini_assistant_response_characters', 0))} chars · "
             f"question {metric('gemini_transcription_request_ms') / 1_000:.2f} s · "
             f"speech {metric('gemini_speech_request_ms') / 1_000:.2f} s · "
+            f"first TTS request {metric('gemini_tts_first_request_ms'):.0f} ms · "
+            f"first TTS audio {metric('gemini_tts_first_audio_ms'):.0f} ms · "
+            f"first playback {metric('gemini_tts_first_playback_ms'):.0f} ms · "
             f"vision {metric('gemini_vision_request_ms') / 1_000:.2f} s · "
             f"audio send {metric('gemini_send_ms'):.1f} ms"
         )
@@ -2175,6 +2210,47 @@ class MainWindow(QMainWindow):
         else:
             self._append_assistant_stream_chunk(chunk)
 
+    def _assistant_answer_sentence_ready(
+        self,
+        sentence: str,
+        request_id: int | None,
+        generation: int,
+    ) -> None:
+        if (
+            request_id is None
+            or not self._voice_turn_active
+            or request_id != self._active_voice_turn_id
+            or generation != self._active_assistant_generation
+        ):
+            return
+        if self._active_speech_generation is None:
+            self._speech_generation_finished = False
+            self._speech_playback_seen = False
+            self._speech_playback_completed = False
+            self._speech_audio_duration_seconds = 0.0
+            self._voice_speaking = False
+            self._speech_turn_started_at = monotonic()
+            self._tts_first_playback_recorded = False
+            speech_generation = self.speech_service.begin_turn(request_id)
+            if speech_generation is None:
+                self._finish_voice_turn(
+                    VoiceInteractionState.ERROR,
+                    "Could not start Gemini incremental speech.",
+                )
+                return
+            self._active_speech_generation = speech_generation
+        if not self.speech_service.enqueue_sentence(
+            sentence,
+            self.tts_voice_combo.currentText(),
+            self.tts_speed_spinbox.value(),
+            turn_id=request_id,
+            generation=self._active_speech_generation,
+        ):
+            self._finish_voice_turn(
+                VoiceInteractionState.ERROR,
+                "Could not queue Gemini incremental speech.",
+            )
+
     def _begin_assistant_stream(self, chunk: str) -> None:
         cursor = self.assistant_conversation_view.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
@@ -2277,18 +2353,23 @@ class MainWindow(QMainWindow):
             self._speech_playback_completed = False
             self._speech_audio_duration_seconds = 0.0
             self._voice_speaking = False
-            if not self.speech_service.speak(
-                result.answer,
-                self.tts_voice_combo.currentText(),
-                self.tts_speed_spinbox.value(),
-                turn_id=active_turn_id,
+            if self._active_speech_generation is None:
+                speech_generation = self.speech_service.begin_turn(active_turn_id)
+                if speech_generation is None:
+                    self._finish_voice_turn(
+                        VoiceInteractionState.ERROR,
+                        "Could not start Gemini incremental speech.",
+                    )
+                    return
+                self._active_speech_generation = speech_generation
+            if not self.speech_service.finish_turn(
+                active_turn_id,
+                self._active_speech_generation,
             ):
                 self._finish_voice_turn(
                     VoiceInteractionState.ERROR,
-                    "Could not start Gemini speech generation.",
+                    "Could not finish Gemini incremental speech.",
                 )
-            else:
-                self._active_speech_generation = self.speech_service.generation
 
     def _voice_assistant_failed(
         self,
@@ -2304,6 +2385,8 @@ class MainWindow(QMainWindow):
             return
         self._discard_assistant_stream()
         self._append_assistant_message("Voice interaction", message)
+        self.speech_service.cancel()
+        self.audio_manager.stop_playback()
         self._finish_voice_turn(VoiceInteractionState.ERROR, message)
 
     def _assistant_error(self, message: str) -> None:
@@ -2387,6 +2470,14 @@ class MainWindow(QMainWindow):
                 VoiceInteractionState.SPEAKING,
                 "Playing the Gemini answer.",
             )
+            if (
+                not self._tts_first_playback_recorded
+                and self._speech_turn_started_at is not None
+            ):
+                self._tts_first_playback_recorded = True
+                self.performance_diagnostics.record_tts_first_playback(
+                    (monotonic() - self._speech_turn_started_at) * 1_000
+                )
         if not active:
             self.output_level_bar.setValue(0)
         self._update_status()

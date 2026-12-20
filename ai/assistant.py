@@ -35,6 +35,82 @@ from knowledge.search import SearchMatch
 
 SOURCE_MARKER_PATTERN = re.compile(r"\[S(\d+)\]")
 MAX_CONCURRENT_ASSISTANT_REQUESTS = 2
+COMMON_SENTENCE_ABBREVIATIONS = frozenset(
+    {
+        "mr", "mrs", "ms", "mx", "dr", "prof", "sr", "jr", "st", "no",
+        "no.", "vs", "etc", "eg", "e.g", "ie", "i.e", "fig", "dept",
+    }
+)
+
+
+class SentenceAccumulator:
+    """Split streamed text into complete sentences across arbitrary chunks."""
+
+    def __init__(self) -> None:
+        self._buffer = ""
+
+    def feed(self, text: str) -> tuple[str, ...]:
+        if not text:
+            return ()
+        self._buffer += text
+        return self._extract_complete()
+
+    def flush(self) -> tuple[str, ...]:
+        text = self._buffer.strip()
+        self._buffer = ""
+        return (text,) if text else ()
+
+    def _extract_complete(self) -> tuple[str, ...]:
+        sentences: list[str] = []
+        search_from = 0
+        while search_from < len(self._buffer):
+            boundary = self._find_next_boundary(search_from)
+            if boundary is None:
+                break
+            end = boundary + 1
+            while end < len(self._buffer) and self._buffer[end] in "\")]}\"'":
+                end += 1
+            sentence = self._buffer[:end].strip()
+            if sentence:
+                sentences.append(sentence)
+            self._buffer = self._buffer[end:].lstrip()
+            search_from = 0
+        return tuple(sentences)
+
+    def _find_next_boundary(self, start: int) -> int | None:
+        for index in range(start, len(self._buffer)):
+            punctuation = self._buffer[index]
+            if punctuation not in ".?!":
+                continue
+            if punctuation == "." and not self._is_period_boundary(index):
+                continue
+            next_index = index + 1
+            while (
+                next_index < len(self._buffer)
+                and self._buffer[next_index] in "\")]}\"'"
+            ):
+                next_index += 1
+            if next_index >= len(self._buffer):
+                return index
+            if self._buffer[next_index].isspace():
+                return index
+        return None
+
+    def _is_period_boundary(self, index: int) -> bool:
+        previous = index - 1
+        next_index = index + 1
+        if previous >= 0 and next_index < len(self._buffer):
+            if self._buffer[previous].isdigit() and self._buffer[next_index].isdigit():
+                return False
+        word_start = previous
+        while word_start >= 0 and self._buffer[word_start].isalpha():
+            word_start -= 1
+        word = self._buffer[word_start + 1:index].casefold()
+        if word in COMMON_SENTENCE_ABBREVIATIONS:
+            return False
+        if len(word) == 1:
+            return False
+        return True
 
 
 @dataclass(frozen=True)
@@ -61,6 +137,7 @@ class AssistantService(QObject):
     answer_ready = Signal(object)
     answer_stream_started = Signal(object, int)
     answer_chunk_ready = Signal(str, object, int)
+    answer_sentence_ready = Signal(str, object, int)
     error_occurred = Signal(str)
     request_error = Signal(str, int, int)
     conversation_cleared = Signal()
@@ -298,6 +375,8 @@ class AssistantService(QObject):
         chunk_count = 0
         character_count = 0
         first_chunk_ms: float | None = None
+        first_sentence_ms: float | None = None
+        sentence_accumulator = SentenceAccumulator()
         try:
             if cancel_event.is_set() or not self._is_current(generation):
                 raise _AssistantRequestCancelled()
@@ -321,8 +400,28 @@ class AssistantService(QObject):
                     chunk_count += 1
                     character_count += len(chunk)
                     self.answer_chunk_ready.emit(chunk, request_id, generation)
+                    for sentence in sentence_accumulator.feed(chunk):
+                        if first_sentence_ms is None:
+                            first_sentence_ms = (
+                                monotonic() - request_started
+                            ) * 1_000
+                        self.answer_sentence_ready.emit(
+                            sentence,
+                            request_id,
+                            generation,
+                        )
                 if cancel_event.is_set() or not self._is_current(generation):
                     raise _AssistantRequestCancelled()
+                for sentence in sentence_accumulator.flush():
+                    if first_sentence_ms is None:
+                        first_sentence_ms = (
+                            monotonic() - request_started
+                        ) * 1_000
+                    self.answer_sentence_ready.emit(
+                        sentence,
+                        request_id,
+                        generation,
+                    )
             finally:
                 close = getattr(stream, "close", None)
                 if callable(close):
@@ -331,6 +430,10 @@ class AssistantService(QObject):
             if not answer.strip():
                 raise GeminiAssistantError(
                     "Gemini returned an empty answer. Please rephrase your question and try again."
+                )
+            if self._diagnostics is not None:
+                self._diagnostics.record_assistant_answer_complete(
+                    (monotonic() - request_started) * 1_000
                 )
         except _AssistantRequestCancelled:
             raise
@@ -354,6 +457,10 @@ class AssistantService(QObject):
                     chunk_count=chunk_count,
                     character_count=character_count,
                 )
+                if first_sentence_ms is not None:
+                    self._diagnostics.record_assistant_sentence(
+                        first_sentence_ms=first_sentence_ms
+                    )
         safe_answer, cited_references = _resolve_citations(
             answer,
             context.references,

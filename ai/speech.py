@@ -26,6 +26,7 @@ TTS_MAX_TEXT_CHARACTERS = 6_000
 TTS_SAMPLE_RATE = 24_000
 TTS_STREAM_CHUNK_FRAMES = 24_000
 TTS_STYLE_TEMPLATE = "Speak naturally at {speed:.2f}x speed."
+MAX_PENDING_SENTENCE_JOBS = 8
 
 
 class SpeechGenerationError(RuntimeError):
@@ -86,6 +87,7 @@ class GeminiSpeechService(QObject):
     status_changed = Signal(str)
     audio_chunk_ready = Signal(object, int, int, int)
     speech_completed = Signal(int, int)
+    speech_turn_completed = Signal(int, int)
     usage_changed = Signal(str)
     error_occurred = Signal(str, int, int)
 
@@ -105,6 +107,14 @@ class GeminiSpeechService(QObject):
         self._generation = 0
         self._future: Future[None] | None = None
         self._active_stream: object | None = None
+        self._pending_sentence_futures: set[Future[None]] = set()
+        self._turn_id: int | None = None
+        self._turn_generation: int | None = None
+        self._turn_finished = False
+        self._turn_completed = False
+        self._turn_started_at: float | None = None
+        self._tts_first_request_recorded = False
+        self._tts_first_audio_recorded = False
         self._closed = False
 
     def speak(
@@ -177,10 +187,24 @@ class GeminiSpeechService(QObject):
             self._generation += 1
             future = self._future
             stream = self._active_stream
+            sentence_futures = tuple(self._pending_sentence_futures)
             self._active_stream = None
             self._future = None
+            self._pending_sentence_futures = set()
+            self._turn_finished = False
+            self._turn_completed = False
+            self._turn_id = None
+            self._turn_generation = None
+            self._turn_started_at = None
+            self._tts_first_request_recorded = False
+            self._tts_first_audio_recorded = False
+            self._turn_started_at = None
+            self._tts_first_request_recorded = False
+            self._tts_first_audio_recorded = False
         if future is not None:
             future.cancel()
+        for sentence_future in sentence_futures:
+            sentence_future.cancel()
         self._close_stream(stream)
         self.status_changed.emit("Speech generation cancelled.")
 
@@ -189,16 +213,183 @@ class GeminiSpeechService(QObject):
         with self._lock:
             return self._generation
 
+    def begin_turn(self, turn_id: int) -> int | None:
+        """Start one ordered TTS generation for a voice turn."""
+        with self._lock:
+            if self._closed:
+                return None
+            old_futures = tuple(self._pending_sentence_futures)
+            old_stream = self._active_stream
+            old_legacy_future = self._future
+            self._pending_sentence_futures = set()
+            self._active_stream = None
+            self._future = None
+            self._turn_finished = False
+            self._turn_completed = False
+            self._generation += 1
+            generation = self._generation
+            self._turn_id = turn_id
+            self._turn_generation = generation
+            self._turn_finished = False
+            self._turn_completed = False
+            self._turn_started_at = monotonic()
+            self._tts_first_request_recorded = False
+            self._tts_first_audio_recorded = False
+        if old_legacy_future is not None:
+            old_legacy_future.cancel()
+        for old_future in old_futures:
+            old_future.cancel()
+        self._close_stream(old_stream)
+        self.status_changed.emit("Generating incremental speech...")
+        return generation
+
+    def enqueue_sentence(
+        self,
+        text: str,
+        voice: str,
+        speed: float,
+        turn_id: int,
+        generation: int,
+    ) -> bool:
+        """Enqueue one complete sentence behind all earlier sentences."""
+        spoken_text = text.strip()
+        if not spoken_text:
+            return True
+        if len(spoken_text) > TTS_MAX_TEXT_CHARACTERS:
+            self.error_occurred.emit(
+                f"Spoken responses are limited to "
+                f"{TTS_MAX_TEXT_CHARACTERS:,} characters.",
+                turn_id,
+                generation,
+            )
+            return False
+        with self._lock:
+            if (
+                self._closed
+                or self._turn_id != turn_id
+                or self._turn_generation != generation
+                or self._turn_completed
+            ):
+                return False
+            if len(self._pending_sentence_futures) >= MAX_PENDING_SENTENCE_JOBS:
+                saturation = True
+            else:
+                saturation = False
+        if saturation:
+            self.error_occurred.emit(
+                "Speech sentence queue is full; this sentence was not generated.",
+                turn_id,
+                generation,
+            )
+            return False
+        try:
+            future = self._executor.submit(
+                self._generate,
+                spoken_text,
+                voice,
+                speed,
+                generation,
+                turn_id,
+                False,
+            )
+        except RuntimeError as error:
+            self.error_occurred.emit(
+                f"Could not start incremental speech: {error}",
+                turn_id,
+                generation,
+            )
+            return False
+        with self._lock:
+            if (
+                self._closed
+                or self._turn_id != turn_id
+                or self._turn_generation != generation
+                or self._turn_completed
+            ):
+                future.cancel()
+                return False
+            self._pending_sentence_futures.add(future)
+        if self._diagnostics is not None:
+            self._diagnostics.task_delta("speech_generation", 1)
+        future.add_done_callback(
+            lambda completed: self._complete_sentence_future(
+                completed,
+                turn_id,
+                generation,
+            )
+        )
+        return True
+
+    def finish_turn(self, turn_id: int, generation: int) -> bool:
+        with self._lock:
+            if (
+                self._closed
+                or self._turn_id != turn_id
+                or self._turn_generation != generation
+                or self._turn_completed
+            ):
+                return False
+            self._turn_finished = True
+        self._maybe_complete_turn(turn_id, generation)
+        return True
+
+    def _complete_sentence_future(
+        self,
+        future: Future[None],
+        turn_id: int,
+        generation: int,
+    ) -> None:
+        if self._diagnostics is not None:
+            self._diagnostics.task_delta("speech_generation", -1)
+        error_message = ""
+        try:
+            future.result()
+        except Exception as error:
+            error_message = str(error)
+        with self._lock:
+            self._pending_sentence_futures.discard(future)
+            stale = (
+                self._closed
+                or self._turn_id != turn_id
+                or self._turn_generation != generation
+            )
+        if error_message and not stale:
+            self.error_occurred.emit(error_message, turn_id, generation)
+        if not stale:
+            self._maybe_complete_turn(turn_id, generation)
+
+    def _maybe_complete_turn(self, turn_id: int, generation: int) -> None:
+        with self._lock:
+            if (
+                self._closed
+                or self._turn_id != turn_id
+                or self._turn_generation != generation
+                or not self._turn_finished
+                or self._turn_completed
+                or self._pending_sentence_futures
+            ):
+                return
+            self._turn_completed = True
+        self.speech_turn_completed.emit(turn_id, generation)
+
     def shutdown(self) -> None:
         with self._lock:
             self._closed = True
             self._generation += 1
             future = self._future
             stream = self._active_stream
+            sentence_futures = tuple(self._pending_sentence_futures)
             self._active_stream = None
             self._future = None
+            self._pending_sentence_futures = set()
+            self._turn_finished = False
+            self._turn_completed = False
+            self._turn_id = None
+            self._turn_generation = None
         if future is not None:
             future.cancel()
+        for sentence_future in sentence_futures:
+            sentence_future.cancel()
         self._close_stream(stream)
         self._executor.shutdown(wait=False, cancel_futures=True)
 
@@ -225,11 +416,26 @@ class GeminiSpeechService(QObject):
         speed: float,
         generation: int = 0,
         turn_id: int = -1,
+        emit_completed: bool = True,
     ) -> None:
         runtime = self._runtime_factory()
         request_started = monotonic()
         stream: Iterable[object] | None = None
         try:
+            with self._lock:
+                if (
+                    not self._tts_first_request_recorded
+                    and self._turn_started_at is not None
+                    and self._turn_generation == generation
+                ):
+                    self._tts_first_request_recorded = True
+                    first_request_ms = (
+                        monotonic() - self._turn_started_at
+                    ) * 1_000
+                else:
+                    first_request_ms = None
+            if first_request_ms is not None and self._diagnostics is not None:
+                self._diagnostics.record_tts_first_request(first_request_ms)
             stream = runtime.client.interactions.create(
                 model=GEMINI_TTS_MODEL,
                 input=[
@@ -312,7 +518,8 @@ class GeminiSpeechService(QObject):
             self.usage_changed.emit(
                 self._estimate_cost(text, emitted_frames / TTS_SAMPLE_RATE)
             )
-            self.speech_completed.emit(turn_id, generation)
+            if emit_completed:
+                self.speech_completed.emit(turn_id, generation)
         except SpeechGenerationError:
             raise
         except Exception as error:
@@ -355,6 +562,20 @@ class GeminiSpeechService(QObject):
         if not self._is_current(generation):
             return
         samples = np.frombuffer(raw_audio, dtype="<i2").astype(np.float32) / 32768
+        with self._lock:
+            if (
+                not self._tts_first_audio_recorded
+                and self._turn_started_at is not None
+                and self._turn_generation == generation
+            ):
+                self._tts_first_audio_recorded = True
+                first_audio_ms = (
+                    monotonic() - self._turn_started_at
+                ) * 1_000
+            else:
+                first_audio_ms = None
+        if first_audio_ms is not None and self._diagnostics is not None:
+            self._diagnostics.record_tts_first_audio(first_audio_ms)
         self.audio_chunk_ready.emit(
             samples,
             TTS_SAMPLE_RATE,

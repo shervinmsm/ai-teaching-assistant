@@ -14,7 +14,11 @@ from unittest.mock import Mock, patch
 import httpx2
 from PySide6.QtWidgets import QApplication
 
-from ai.assistant import AssistantService, _resolve_citations
+from ai.assistant import (
+    AssistantService,
+    SentenceAccumulator,
+    _resolve_citations,
+)
 from ai.context import (
     AssistantReference,
     ConversationMessage,
@@ -399,6 +403,41 @@ class AssistantServiceTests(unittest.TestCase):
             application if isinstance(application, QApplication) else QApplication([])
         )
 
+    def test_sentence_accumulator_handles_boundaries_across_chunks(self) -> None:
+        accumulator = SentenceAccumulator()
+        self.assertEqual(
+            accumulator.feed("Hello J."),
+            (),
+        )
+        self.assertEqual(
+            accumulator.feed(" Smith. The value is 3.14"),
+            ("Hello J. Smith.",),
+        )
+        self.assertEqual(
+            accumulator.feed(" now! Is Dr. Rivera ready?"),
+            ("The value is 3.14 now!", "Is Dr. Rivera ready?"),
+        )
+        self.assertEqual(accumulator.flush(), ())
+
+    def test_sentence_accumulator_handles_multiple_sentences_and_flushes(self) -> None:
+        accumulator = SentenceAccumulator()
+        self.assertEqual(
+            accumulator.feed(
+                "First sentence. Second sentence! Third sentence? "
+                "This is still incomplete"
+            ),
+            (
+                "First sentence.",
+                "Second sentence!",
+                "Third sentence?",
+            ),
+        )
+        self.assertEqual(
+            accumulator.flush(),
+            ("This is still incomplete",),
+        )
+        self.assertEqual(accumulator.flush(), ())
+
     def test_answers_english_persian_followups_and_clears_history(self) -> None:
         match = _make_match(
             name="biology.pdf",
@@ -575,6 +614,75 @@ class AssistantServiceTests(unittest.TestCase):
             generator.release.set()
             service.shutdown()
 
+    def test_generation_error_after_sentence_does_not_emit_stale_answer(self) -> None:
+        sentences: list[str] = []
+        replies: list[AssistantReply] = []
+        errors: list[str] = []
+        service = AssistantService(
+            document_search=lambda query, limit: (),
+            answer_generator=_SentenceThenErrorGenerator(),
+        )
+        service.answer_sentence_ready.connect(
+            lambda sentence, request_id, generation: sentences.append(sentence)
+        )
+        service.answer_ready.connect(replies.append)
+        service.error_occurred.connect(errors.append)
+        try:
+            self.assertTrue(service.ask("Break", (), request_id=9))
+            self.assertTrue(
+                _wait_for(
+                    self.application,
+                    lambda: bool(errors),
+                    timeout=2.0,
+                )
+            )
+            self.assertEqual(sentences, ["First before failure."])
+            self.assertEqual(replies, [])
+        finally:
+            service.shutdown()
+
+    def test_first_complete_sentence_is_emitted_before_generation_finishes(self) -> None:
+        generator = _SentenceThenBlockGenerator()
+        sentences: list[str] = []
+        replies: list[AssistantReply] = []
+        service = AssistantService(
+            document_search=lambda query, limit: (),
+            answer_generator=generator,
+        )
+        service.answer_sentence_ready.connect(
+            lambda sentence, request_id, generation: sentences.append(sentence)
+        )
+        service.answer_ready.connect(replies.append)
+        try:
+            self.assertTrue(
+                service.ask("Explain it", (), request_id=7)
+            )
+            self.assertTrue(generator.started.wait(timeout=2.0))
+            self.assertTrue(
+                _wait_for(
+                    self.application,
+                    lambda: len(sentences) == 1,
+                    timeout=2.0,
+                )
+            )
+            self.assertEqual(sentences, ["First complete sentence."])
+            self.assertEqual(replies, [])
+            generator.release.set()
+            self.assertTrue(
+                _wait_for(
+                    self.application,
+                    lambda: bool(replies),
+                    timeout=2.0,
+                )
+            )
+            self.assertEqual(
+                sentences,
+                ["First complete sentence.", "Second complete sentence."],
+            )
+        finally:
+            generator.release.set()
+            service.shutdown()
+
     def test_interruptions_bound_workers_and_reject_when_both_streams_are_stuck(self) -> None:
         generator = _RepeatedBlockingAnswerGenerator()
         service = AssistantService(
@@ -721,6 +829,27 @@ class _RepeatedBlockingAnswerGenerator:
         finally:
             with self._lock:
                 self._active -= 1
+
+
+class _SentenceThenErrorGenerator:
+    def generate_stream(self, prompt: str) -> Iterator[str]:
+        del prompt
+        yield "First before failure."
+        raise RuntimeError("generation failed")
+
+
+class _SentenceThenBlockGenerator:
+    def __init__(self) -> None:
+        self.started = Event()
+        self.release = Event()
+
+    def generate_stream(self, prompt: str) -> Iterator[str]:
+        del prompt
+        yield "First complete "
+        yield "sentence."
+        self.started.set()
+        self.release.wait(timeout=2.0)
+        yield " Second complete sentence."
 
 
 if __name__ == "__main__":
