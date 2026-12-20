@@ -2246,10 +2246,10 @@ class MainWindow(QMainWindow):
             turn_id=request_id,
             generation=self._active_speech_generation,
         ):
-            self._finish_voice_turn(
-                VoiceInteractionState.ERROR,
-                "Could not queue Gemini incremental speech.",
-            )
+            # The speech service already emits a content-free, turn-scoped
+            # error. Continue accepting later sentences; finish_turn will
+            # establish EOS after Gemini and all accepted jobs complete.
+            return
 
     def _begin_assistant_stream(self, chunk: str) -> None:
         cursor = self.assistant_conversation_view.textCursor()

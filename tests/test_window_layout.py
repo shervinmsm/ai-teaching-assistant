@@ -863,6 +863,20 @@ class MainWindowLayoutTests(unittest.TestCase):
                     )
                 )
                 finish_turn.assert_called_once_with(22, 91)
+
+            window._active_speech_generation = 91
+            with patch.object(
+                window.speech_service,
+                "enqueue_sentence",
+                return_value=False,
+            ):
+                window._assistant_answer_sentence_ready(
+                    "This sentence could not be queued.",
+                    22,
+                    33,
+                )
+            self.assertTrue(window._voice_turn_active)
+            self.assertEqual(window._active_voice_turn_id, 22)
         finally:
             window.close()
 

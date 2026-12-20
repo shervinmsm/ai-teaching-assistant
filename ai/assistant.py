@@ -94,6 +94,8 @@ class SentenceAccumulator:
                 return index
             if self._buffer[next_index].isspace():
                 return index
+            if punctuation != "." and self._buffer[next_index].isalpha():
+                return index
         return None
 
     def _is_period_boundary(self, index: int) -> bool:

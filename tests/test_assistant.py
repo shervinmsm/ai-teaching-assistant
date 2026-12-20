@@ -419,6 +419,14 @@ class AssistantServiceTests(unittest.TestCase):
         )
         self.assertEqual(accumulator.flush(), ())
 
+    def test_sentence_accumulator_handles_no_space_after_exclamation(self) -> None:
+        accumulator = SentenceAccumulator()
+        self.assertEqual(
+            accumulator.feed("Stop!Next sentence."),
+            ("Stop!", "Next sentence."),
+        )
+        self.assertEqual(accumulator.flush(), ())
+
     def test_sentence_accumulator_handles_multiple_sentences_and_flushes(self) -> None:
         accumulator = SentenceAccumulator()
         self.assertEqual(
