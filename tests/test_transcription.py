@@ -117,6 +117,43 @@ class _FakeLiveConnection:
         self.session.closed = True
 
 
+class _BlockingQuestionSession:
+    def __init__(self) -> None:
+        self.started = Event()
+        self.closed = False
+
+    async def send_realtime_input(
+        self,
+        *,
+        audio: _FakeAudioBlob | None = None,
+        audio_stream_end: bool | None = None,
+    ) -> None:
+        del audio, audio_stream_end
+
+    async def receive(self) -> AsyncIterator[object]:
+        self.started.set()
+        while not self.closed:
+            await asyncio.sleep(0.01)
+            yield SimpleNamespace(server_content=None)
+
+
+class _BlockingQuestionConnection:
+    def __init__(self, session: _BlockingQuestionSession) -> None:
+        self.session = session
+
+    async def __aenter__(self) -> _BlockingQuestionSession:
+        return self.session
+
+    async def __aexit__(
+        self,
+        exception_type: object,
+        exception: object,
+        traceback: object,
+    ) -> None:
+        del exception_type, exception, traceback
+        self.session.closed = True
+
+
 class _FakeQuotaError(Exception):
     code = 429
 
@@ -312,6 +349,49 @@ class TranscriptionServiceTests(unittest.TestCase):
                 client.live_api.sessions[1].max_active_contexts,
                 1,
             )
+        finally:
+            service.shutdown()
+
+    def test_cancelling_active_question_closes_session_and_unblocks_next_turn(self) -> None:
+        client_factory, client = self._create_client_factory(
+            ("Replacement question.",)
+        )
+        original_connect = client.live_api.connect
+        blocked_session = _BlockingQuestionSession()
+        connection_count = 0
+
+        def connect(*, model: str, config: object) -> object:
+            nonlocal connection_count
+            connection_count += 1
+            if connection_count == 1:
+                return _BlockingQuestionConnection(blocked_session)
+            return original_connect(model=model, config=config)
+
+        client.live_api.connect = connect
+        service = TranscriptionService(
+            _FakeAudioSource(),
+            client_factory=client_factory,
+        )
+        transcribed: list[tuple[str, int]] = []
+        service.question_transcribed.connect(
+            lambda question, turn_id: transcribed.append((question, turn_id))
+        )
+        audio = np.ones(GEMINI_SAMPLE_RATE, dtype=np.float32) * 0.1
+        try:
+            self.assertTrue(service.transcribe_question(audio, GEMINI_SAMPLE_RATE, 1))
+            self.assertTrue(blocked_session.started.wait(timeout=2.0))
+
+            service.cancel_question_transcription()
+            self.assertTrue(service.transcribe_question(audio, GEMINI_SAMPLE_RATE, 2))
+            self.assertTrue(
+                self._wait_until(
+                    lambda: transcribed == [("Replacement question.", 2)]
+                )
+            )
+            self.assertTrue(blocked_session.closed)
+            self.assertEqual(len(client.live_api.sessions), 1)
+            self.assertIsNotNone(service._question_runtime)
+            self.assertIs(service._question_runtime.client, client)
         finally:
             service.shutdown()
 

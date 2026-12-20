@@ -5,7 +5,7 @@ from __future__ import annotations
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 import re
-from threading import Lock
+from threading import Event, Lock
 from time import monotonic
 from typing import Callable, Iterable, Protocol
 
@@ -34,6 +34,7 @@ from diagnostics.performance import PerformanceDiagnostics
 from knowledge.search import SearchMatch
 
 SOURCE_MARKER_PATTERN = re.compile(r"\[S(\d+)\]")
+MAX_CONCURRENT_ASSISTANT_REQUESTS = 2
 
 
 @dataclass(frozen=True)
@@ -75,7 +76,7 @@ class AssistantService(QObject):
         self._answer_generator = answer_generator or GeminiAssistant()
         self._diagnostics = diagnostics
         self._executor = ThreadPoolExecutor(
-            max_workers=1,
+            max_workers=MAX_CONCURRENT_ASSISTANT_REQUESTS,
             thread_name_prefix="ClassroomAI-Assistant",
         )
         self._lock = Lock()
@@ -83,6 +84,8 @@ class AssistantService(QObject):
         self._generation = 0
         self._pending = False
         self._pending_future: Future[AssistantReply] | None = None
+        self._pending_cancel_event: Event | None = None
+        self._inflight_futures: set[Future[AssistantReply]] = set()
         self._closed = False
 
     def ask(
@@ -112,11 +115,23 @@ class AssistantService(QObject):
                 failure_message = "Wait for the current answer to finish."
                 generation = self._generation
                 history = ()
+            elif (
+                len(self._inflight_futures)
+                >= MAX_CONCURRENT_ASSISTANT_REQUESTS
+            ):
+                failure_message = (
+                    "The assistant is still stopping cancelled requests. "
+                    "Please retry shortly."
+                )
+                generation = self._generation
+                history = ()
             else:
                 failure_message = ""
                 self._pending = True
                 generation = self._generation
                 history = tuple(self._history)
+                cancel_event = Event()
+                self._pending_cancel_event = cancel_event
         if failure_message:
             self.error_occurred.emit(failure_message)
             return False
@@ -134,10 +149,13 @@ class AssistantService(QObject):
                 request_id,
                 generation,
                 pdf_reading_enabled,
+                cancel_event,
             )
         except RuntimeError as error:
             with self._lock:
                 self._pending = False
+                self._pending_cancel_event = None
+            cancel_event.set()
             self.pending_changed.emit(False)
             self.error_occurred.emit(f"Could not start the assistant: {error}")
             return False
@@ -145,7 +163,9 @@ class AssistantService(QObject):
             accepted = generation == self._generation and not self._closed
             if accepted:
                 self._pending_future = future
+            self._inflight_futures.add(future)
         if not accepted:
+            cancel_event.set()
             future.cancel()
         if self._diagnostics is not None:
             self._diagnostics.task_delta("assistant_request", 1)
@@ -165,21 +185,34 @@ class AssistantService(QObject):
             self._history.clear()
             self._pending = False
             future = self._pending_future
+            cancel_event = self._pending_cancel_event
             self._pending_future = None
+            self._pending_cancel_event = None
+        if cancel_event is not None:
+            cancel_event.set()
         if future is not None:
             future.cancel()
         self.pending_changed.emit(False)
         self.conversation_cleared.emit()
 
     def cancel_pending(self) -> None:
-        """Ignore an in-flight response without clearing conversation history."""
+        """Invalidate an answer and stop consuming its stream when it yields.
+
+        A synchronous SDK read cannot be interrupted safely while blocked in
+        ``next()``. One bounded replacement slot keeps the next turn moving;
+        ``ask`` rejects work if both slots remain occupied.
+        """
         with self._lock:
             if not self._pending:
                 return
             self._generation += 1
             self._pending = False
             future = self._pending_future
+            cancel_event = self._pending_cancel_event
             self._pending_future = None
+            self._pending_cancel_event = None
+        if cancel_event is not None:
+            cancel_event.set()
         if future is not None:
             future.cancel()
         self.pending_changed.emit(False)
@@ -190,7 +223,11 @@ class AssistantService(QObject):
             self._generation += 1
             self._pending = False
             future = self._pending_future
+            cancel_event = self._pending_cancel_event
             self._pending_future = None
+            self._pending_cancel_event = None
+        if cancel_event is not None:
+            cancel_event.set()
         if future is not None:
             future.cancel()
         self._executor.shutdown(wait=False, cancel_futures=True)
@@ -205,6 +242,7 @@ class AssistantService(QObject):
         request_id: int | None,
         generation: int,
         pdf_reading_enabled: bool,
+        cancel_event: Event,
     ) -> AssistantReply:
         transcript_query = " ".join(
             segment.text for segment in transcript[-3:] if segment.text.strip()
@@ -222,6 +260,9 @@ class AssistantService(QObject):
                     "Could not retrieve local PDF context: "
                     f"{type(error).__name__}: {error}"
                 ) from error
+
+        if cancel_event.is_set() or not self._is_current(generation):
+            raise _AssistantRequestCancelled()
 
         context = build_assistant_context(
             question,
@@ -250,28 +291,42 @@ class AssistantService(QObject):
                 retained_passage_count=context.retained_passage_count,
                 passage_character_limit=context.passage_character_limit,
             )
+        if cancel_event.is_set() or not self._is_current(generation):
+            raise _AssistantRequestCancelled()
         request_started = monotonic()
         answer_parts: list[str] = []
         chunk_count = 0
         character_count = 0
         first_chunk_ms: float | None = None
         try:
-            if not self._is_current(generation):
+            if cancel_event.is_set() or not self._is_current(generation):
                 raise _AssistantRequestCancelled()
             self.answer_stream_started.emit(request_id, generation)
-            for chunk in self._answer_generator.generate_stream(context.prompt):
-                if not self._is_current(generation):
-                    raise _AssistantRequestCancelled()
-                if not chunk:
-                    continue
-                if first_chunk_ms is None:
-                    first_chunk_ms = (monotonic() - request_started) * 1_000
-                answer_parts.append(chunk)
-                chunk_count += 1
-                character_count += len(chunk)
-                self.answer_chunk_ready.emit(chunk, request_id, generation)
-            if not self._is_current(generation):
+            if cancel_event.is_set() or not self._is_current(generation):
                 raise _AssistantRequestCancelled()
+            stream = iter(self._answer_generator.generate_stream(context.prompt))
+            try:
+                while not cancel_event.is_set() and self._is_current(generation):
+                    try:
+                        chunk = next(stream)
+                    except StopIteration:
+                        break
+                    if cancel_event.is_set() or not self._is_current(generation):
+                        raise _AssistantRequestCancelled()
+                    if not chunk:
+                        continue
+                    if first_chunk_ms is None:
+                        first_chunk_ms = (monotonic() - request_started) * 1_000
+                    answer_parts.append(chunk)
+                    chunk_count += 1
+                    character_count += len(chunk)
+                    self.answer_chunk_ready.emit(chunk, request_id, generation)
+                if cancel_event.is_set() or not self._is_current(generation):
+                    raise _AssistantRequestCancelled()
+            finally:
+                close = getattr(stream, "close", None)
+                if callable(close):
+                    close()
             answer = "".join(answer_parts)
             if not answer.strip():
                 raise GeminiAssistantError(
@@ -324,6 +379,8 @@ class AssistantService(QObject):
     ) -> None:
         if self._diagnostics is not None:
             self._diagnostics.task_delta("assistant_request", -1)
+        with self._lock:
+            self._inflight_futures.discard(future)
         try:
             reply = future.result()
             error_message = ""
@@ -341,6 +398,7 @@ class AssistantService(QObject):
                 return
             self._pending = False
             self._pending_future = None
+            self._pending_cancel_event = None
             if reply is not None:
                 self._history.extend(
                     (

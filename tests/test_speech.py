@@ -1,12 +1,19 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
 from io import BytesIO
+import os
+from threading import Event
+from time import monotonic, sleep
 import wave
 from types import SimpleNamespace
 import unittest
 
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
 import numpy as np
+from PySide6.QtWidgets import QApplication
 
 from ai.speech import (
     GEMINI_TTS_MODEL,
@@ -46,8 +53,8 @@ class _FakeInteractions:
 
 
 class _FakeClient:
-    def __init__(self) -> None:
-        self.interactions = _FakeInteractions()
+    def __init__(self, interactions: object | None = None) -> None:
+        self.interactions = interactions or _FakeInteractions()
         self.closed = False
 
     def close(self) -> None:
@@ -55,6 +62,10 @@ class _FakeClient:
 
 
 class GeminiSpeechTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.application = QApplication.instance() or QApplication([])
+
     def test_speech_request_uses_documented_tts_model_and_voice(self) -> None:
         client = _FakeClient()
         service = GeminiSpeechService(
@@ -109,6 +120,144 @@ class GeminiSpeechTests(unittest.TestCase):
             self.assertTrue(client.closed)
         finally:
             service.shutdown()
+
+    def test_interruptions_close_active_stream_and_bound_worker_resources(self) -> None:
+        interactions = _InterruptibleInteractions()
+        clients: list[_FakeClient] = []
+
+        def create_runtime() -> _SpeechRuntime:
+            client = _FakeClient(interactions)
+            clients.append(client)
+            return _SpeechRuntime(client=client)
+
+        service = GeminiSpeechService(runtime_factory=create_runtime)
+        audio_turns: list[int] = []
+        completed: list[int] = []
+        errors: list[tuple[str, int, int]] = []
+        completed_event = Event()
+        service.audio_chunk_ready.connect(
+            lambda samples, sample_rate, turn_id, generation: audio_turns.append(
+                turn_id
+            )
+        )
+
+        def on_completed(turn_id: int, generation: int) -> None:
+            completed.append(turn_id)
+            completed_event.set()
+
+        service.speech_completed.connect(on_completed)
+        service.error_occurred.connect(
+            lambda message, turn_id, generation: errors.append(
+                (message, turn_id, generation)
+            )
+        )
+        try:
+            for turn_id in range(3):
+                self.assertTrue(
+                    service.speak(
+                        f"Obsolete response {turn_id}.",
+                        "Kore",
+                        1.0,
+                        turn_id=turn_id,
+                    )
+                )
+                self.assertTrue(
+                    interactions.stream_created[turn_id].wait(timeout=2.0)
+                )
+                stream = interactions.blocking_streams[turn_id]
+                self.assertTrue(stream.started.wait(timeout=2.0))
+                service.cancel()
+                self.assertTrue(stream.closed)
+
+            self.assertTrue(
+                service.speak("Current response.", "Kore", 1.0, turn_id=3)
+            )
+            self.assertTrue(
+                _wait_for(self.application, completed_event.is_set, timeout=3.0),
+                errors,
+            )
+            self.assertEqual(completed, [3])
+            self.assertEqual(audio_turns, [3])
+            self.assertTrue(all(stream.closed for stream in interactions.blocking_streams))
+            self.assertEqual(len(clients), 4)
+            self.assertTrue(all(client.closed for client in clients))
+            self.assertLessEqual(
+                len(service._executor._threads),
+                1,
+            )
+        finally:
+            service.shutdown()
+
+
+class _BlockingSpeechStream:
+    def __init__(self) -> None:
+        self.started = Event()
+        self._release = Event()
+        self._yielded = False
+        self.closed = False
+        with wave.open(BytesIO(_wav_bytes()), "rb") as wav_file:
+            pcm = wav_file.readframes(wav_file.getnframes())
+        self._event = SimpleNamespace(
+            event_type="step.delta",
+            delta=SimpleNamespace(
+                type="audio",
+                data=base64.b64encode(pcm).decode("ascii"),
+            ),
+        )
+
+    def __iter__(self) -> _BlockingSpeechStream:
+        return self
+
+    def __next__(self) -> object:
+        if self._yielded:
+            raise StopIteration
+        self.started.set()
+        self._release.wait(timeout=5.0)
+        self._yielded = True
+        return self._event
+
+    def close(self) -> None:
+        self.closed = True
+        self._release.set()
+
+
+class _InterruptibleInteractions:
+    def __init__(self) -> None:
+        self.blocking_streams: list[_BlockingSpeechStream] = []
+        self.stream_created = [Event(), Event(), Event()]
+        with wave.open(BytesIO(_wav_bytes()), "rb") as wav_file:
+            pcm = wav_file.readframes(wav_file.getnframes())
+        self._audio_event = SimpleNamespace(
+            event_type="step.delta",
+            delta=SimpleNamespace(
+                type="audio",
+                data=base64.b64encode(pcm).decode("ascii"),
+            ),
+        )
+
+    def create(self, **request: object) -> object:
+        del request
+        if len(self.blocking_streams) < 3:
+            stream = _BlockingSpeechStream()
+            self.blocking_streams.append(stream)
+            self.stream_created[len(self.blocking_streams) - 1].set()
+            return stream
+        return [self._audio_event]
+
+
+def _wait_for(
+    application: QApplication,
+    predicate: Callable[[], bool],
+    timeout: float,
+) -> bool:
+    deadline = monotonic() + timeout
+    while monotonic() < deadline:
+        application.processEvents()
+        if predicate():
+            return True
+        sleep(0.01)
+    application.processEvents()
+    return predicate()
 
 
 if __name__ == "__main__":

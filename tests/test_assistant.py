@@ -6,7 +6,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 from time import monotonic, sleep
 import unittest
 from unittest.mock import Mock, patch
@@ -575,6 +575,68 @@ class AssistantServiceTests(unittest.TestCase):
             generator.release.set()
             service.shutdown()
 
+    def test_interruptions_bound_workers_and_reject_when_both_streams_are_stuck(self) -> None:
+        generator = _RepeatedBlockingAnswerGenerator()
+        service = AssistantService(
+            document_search=lambda query, limit: (),
+            answer_generator=generator,
+        )
+        chunks: list[tuple[str, int | None, int]] = []
+        replies: list[AssistantReply] = []
+        errors: list[str] = []
+        service.answer_chunk_ready.connect(
+            lambda chunk, request_id, generation: chunks.append(
+                (chunk, request_id, generation)
+            )
+        )
+        service.answer_ready.connect(replies.append)
+        service.error_occurred.connect(errors.append)
+        try:
+            self.assertTrue(service.ask("First", (), request_id=1))
+            self.assertTrue(generator.started[0].wait(timeout=2.0))
+            service.cancel_pending()
+
+            self.assertTrue(service.ask("Second", (), request_id=2))
+            self.assertTrue(generator.started[1].wait(timeout=2.0))
+            service.cancel_pending()
+
+            self.assertFalse(service.ask("Third", (), request_id=3))
+            self.assertTrue(
+                any("retry shortly" in error for error in errors)
+            )
+
+            generator.release[1].set()
+            self.assertTrue(
+                _wait_for(
+                    self.application,
+                    lambda: len(service._inflight_futures) == 1,
+                )
+            )
+            self.assertTrue(service.ask("Replacement", (), request_id=4))
+            self.assertTrue(generator.started[2].wait(timeout=2.0))
+            generator.release[2].set()
+            self.assertTrue(
+                _wait_for(self.application, lambda: len(replies) == 1)
+            )
+
+            generator.release[0].set()
+            self.assertTrue(
+                _wait_for(
+                    self.application,
+                    lambda: not service._inflight_futures,
+                )
+            )
+            self.assertEqual([reply.request_id for reply in replies], [4])
+            self.assertEqual(
+                [(chunk, request_id) for chunk, request_id, _ in chunks],
+                [("Answer 2", 4)],
+            )
+            self.assertLessEqual(generator.maximum_active, 2)
+        finally:
+            for release in generator.release:
+                release.set()
+            service.shutdown()
+
 
 def _make_match(
     *,
@@ -634,6 +696,31 @@ class _BlockingAnswerGenerator:
         self.started.set()
         self.release.wait(timeout=2.0)
         yield "Stale answer"
+
+
+class _RepeatedBlockingAnswerGenerator:
+    def __init__(self) -> None:
+        self.started = [Event(), Event(), Event()]
+        self.release = [Event(), Event(), Event()]
+        self._lock = Lock()
+        self._calls = 0
+        self._active = 0
+        self.maximum_active = 0
+
+    def generate_stream(self, prompt: str) -> Iterator[str]:
+        del prompt
+        with self._lock:
+            index = self._calls
+            self._calls += 1
+            self._active += 1
+            self.maximum_active = max(self.maximum_active, self._active)
+        try:
+            self.started[index].set()
+            self.release[index].wait(timeout=5.0)
+            yield f"Answer {index}"
+        finally:
+            with self._lock:
+                self._active -= 1
 
 
 if __name__ == "__main__":

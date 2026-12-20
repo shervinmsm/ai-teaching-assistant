@@ -81,12 +81,17 @@ class GeminiAssistant:
                 ),
             )
             emitted_text = False
-            for chunk in stream:
-                text = getattr(chunk, "text", None)
-                if not isinstance(text, str) or not text:
-                    continue
-                emitted_text = True
-                yield text
+            try:
+                for chunk in stream:
+                    text = getattr(chunk, "text", None)
+                    if not isinstance(text, str) or not text:
+                        continue
+                    emitted_text = True
+                    yield text
+            finally:
+                close = getattr(stream, "close", None)
+                if callable(close):
+                    close()
             if not emitted_text:
                 raise GeminiAssistantError(
                     "Gemini returned an empty answer. Please rephrase your question and try again."

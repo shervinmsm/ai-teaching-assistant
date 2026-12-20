@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date
@@ -104,6 +104,7 @@ class GeminiSpeechService(QObject):
         self._lock = Lock()
         self._generation = 0
         self._future: Future[None] | None = None
+        self._active_stream: object | None = None
         self._closed = False
 
     def speak(
@@ -175,9 +176,12 @@ class GeminiSpeechService(QObject):
         with self._lock:
             self._generation += 1
             future = self._future
+            stream = self._active_stream
+            self._active_stream = None
             self._future = None
         if future is not None:
             future.cancel()
+        self._close_stream(stream)
         self.status_changed.emit("Speech generation cancelled.")
 
     @property
@@ -190,10 +194,29 @@ class GeminiSpeechService(QObject):
             self._closed = True
             self._generation += 1
             future = self._future
+            stream = self._active_stream
+            self._active_stream = None
             self._future = None
         if future is not None:
             future.cancel()
+        self._close_stream(stream)
         self._executor.shutdown(wait=False, cancel_futures=True)
+
+    def _close_stream(self, stream: object | None) -> None:
+        if stream is None:
+            return
+        close = getattr(stream, "close", None)
+        if not callable(close):
+            return
+        try:
+            close()
+        except Exception as error:
+            if self._diagnostics is not None:
+                self._diagnostics.increment("speech_stream_close_failures")
+            self.status_changed.emit(
+                f"Could not close the cancelled Gemini speech stream: "
+                f"{type(error).__name__}: {error}"
+            )
 
     def _generate(
         self,
@@ -205,6 +228,7 @@ class GeminiSpeechService(QObject):
     ) -> None:
         runtime = self._runtime_factory()
         request_started = monotonic()
+        stream: Iterable[object] | None = None
         try:
             stream = runtime.client.interactions.create(
                 model=GEMINI_TTS_MODEL,
@@ -235,6 +259,15 @@ class GeminiSpeechService(QObject):
                 },
                 stream=True,
             )
+            with self._lock:
+                is_current = not self._closed and generation == self._generation
+                if is_current:
+                    self._active_stream = stream
+            if not is_current:
+                close = getattr(stream, "close", None)
+                if callable(close):
+                    close()
+                return
             pending_audio = bytearray()
             emitted_audio = False
             emitted_frames = 0
@@ -286,6 +319,15 @@ class GeminiSpeechService(QObject):
             raise SpeechGenerationError(_explain_speech_error(error)) from error
         finally:
             try:
+                if stream is not None:
+                    close = getattr(stream, "close", None)
+                    try:
+                        if callable(close):
+                            close()
+                    finally:
+                        with self._lock:
+                            if self._active_stream is stream:
+                                self._active_stream = None
                 close = getattr(runtime.client, "close", None)
                 if callable(close):
                     close()

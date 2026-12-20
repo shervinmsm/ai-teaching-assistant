@@ -304,6 +304,8 @@ class TranscriptionService(QObject):
         self._question_generation = 0
         self._question_lock = Lock()
         self._question_future: Future[str] | None = None
+        self._question_loop: asyncio.AbstractEventLoop | None = None
+        self._question_task: asyncio.Task[str] | None = None
         self._question_runtime: _GeminiRuntime | None = None
 
     def prepare(self) -> None:
@@ -395,6 +397,7 @@ class TranscriptionService(QObject):
                 self._transcribe_question_sync,
                 audio,
                 sample_rate,
+                generation,
             )
         except RuntimeError as error:
             self.question_error.emit(
@@ -421,9 +424,16 @@ class TranscriptionService(QObject):
         with self._question_lock:
             self._question_generation += 1
             future = self._question_future
+            loop = self._question_loop
+            task = self._question_task
             self._question_future = None
         if future is not None:
             future.cancel()
+        if loop is not None and task is not None and not task.done():
+            try:
+                loop.call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                pass
 
     def shutdown(self) -> None:
         with self._state_lock:
@@ -506,10 +516,14 @@ class TranscriptionService(QObject):
         generation: int,
         turn_id: int,
     ) -> None:
+        if future.cancelled():
+            return
         try:
             text = future.result()
             event_name = "question_transcribed"
             arguments: tuple[object, ...] = (text, turn_id)
+        except asyncio.CancelledError:
+            return
         except _NoQuestionSpeechError as error:
             event_name = "question_error"
             arguments = (str(error), turn_id)
@@ -531,16 +545,34 @@ class TranscriptionService(QObject):
         self,
         samples: np.ndarray,
         sample_rate: int,
+        generation: int | None = None,
     ) -> str:
         request_started = monotonic()
-        try:
-            return asyncio.run(
-                self._transcribe_question_async(
+
+        async def transcribe() -> str:
+            task = asyncio.current_task()
+            loop = asyncio.get_running_loop()
+            if generation is not None:
+                with self._question_lock:
+                    if generation != self._question_generation:
+                        raise asyncio.CancelledError
+                    self._question_loop = loop
+                    self._question_task = task
+            try:
+                return await self._transcribe_question_async(
                     samples,
                     sample_rate,
                     request_started,
                 )
-            )
+            finally:
+                if generation is not None:
+                    with self._question_lock:
+                        if self._question_task is task:
+                            self._question_loop = None
+                            self._question_task = None
+
+        try:
+            return asyncio.run(transcribe())
         finally:
             if self._diagnostics is not None:
                 duration_ms = (monotonic() - request_started) * 1_000
