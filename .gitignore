@@ -2,6 +2,7 @@
 .env
 __pycache__/
 *.pyc
+documents/
 data/document_cache.db
 data/document_cache.db-wal
 data/document_cache.db-shm
